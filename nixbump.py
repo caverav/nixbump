@@ -1064,11 +1064,12 @@ def add(worktree):
     run("git", "fetch", "--quiet", "upstream", "master", cwd=tree)
     base = run("git", "merge-base", "HEAD", "upstream/master", cwd=tree, capture=True)
     # Commits of an update that is still in nixbump belong to that update, not to this branch.
+    # Compare contents, because rewording the update gives it another commit id.
+    log = run("git", "log", "--format=%T %H", f"{base}..HEAD~1", cwd=tree, capture=True)
+    contents = dict(line.split() for line in log.splitlines())
     for path in PREPARED.glob("*.json"):
-        head = json.loads(path.read_text()).get("head")
-        if head and run("git", "merge-base", "--is-ancestor", head, "HEAD", cwd=tree, check=False):
-            if head != run("git", "rev-parse", "HEAD", cwd=tree, capture=True):
-                base = head
+        if head := json.loads(path.read_text()).get("head"):
+            base = contents.get(run("git", "rev-parse", f"{head}^{{tree}}", cwd=tree, capture=True), base)
     subjects = run("git", "log", "--reverse", "--format=%s", f"{base}..HEAD", cwd=tree, capture=True).splitlines()
     if not subjects:
         raise RuntimeError(f"{branch} has no commits of its own")

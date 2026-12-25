@@ -290,6 +290,8 @@ with tempfile.TemporaryDirectory() as tmp:
     update = git("rev-parse", "HEAD").strip()
     (tree / "pkgs/hello/default.nix").write_text("clean\n")
     git("commit", "-qam", "hello: clean up")
+    reworded = git("commit-tree", f"{update}^{{tree}}", "-p", base, "-m", "reworded after the branch was made").strip()
+    n.save_record({**n.load_record("hello"), "head": reworded})
     n.add(tree)
     key = "branch+fix-hello"
     own = n.load_record(key)
