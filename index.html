@@ -52,6 +52,33 @@
   .detail code { user-select: all; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; }
   pre { margin: 8px 0 0; padding: 12px; max-height: 320px; overflow: auto; background: var(--panel);
     border: 1px solid var(--line); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+  .primary:hover { border-color: var(--text); }
+  [hidden] { display: none !important; }
+  dialog { width: min(1080px, 100vw - 24px); max-height: calc(100dvh - 24px); padding: 0; color: var(--text);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+  dialog::backdrop { background: rgb(0 0 0 / .45); }
+  .bar { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 14px 24px;
+    background: var(--bg); border-bottom: 1px solid var(--line); }
+  .bar h2 { font: 600 16px var(--mono); margin: 0; flex: 1; overflow-wrap: anywhere; }
+  dialog section { padding: 14px 24px; border-bottom: 1px solid var(--line); }
+  dialog h3 { font-size: 14px; margin: 0 0 8px; }
+  dialog p { margin: 0 0 10px; max-width: 80ch; }
+  dialog pre { max-height: 380px; }
+  dialog ul { margin: 0 0 12px; padding: 0; list-style: none; }
+  #uStatus { font-weight: 600; }
+  #uError { color: var(--red); overflow-wrap: anywhere; flex-basis: 100%; margin: 0; max-width: none; }
+  #uDiff { max-height: 70dvh; }
+  #uLinks a { margin-right: 14px; }
+  #uSubmit p { flex-basis: 100%; max-width: none; }
+  .actions, dialog form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  dialog input:not([type=checkbox]), textarea { font: 13px var(--mono); padding: 6px 9px; border: 1px solid var(--line);
+    border-radius: 6px; background: var(--panel); color: inherit; }
+  #uCommand { flex: 1; min-width: 220px; }
+  textarea { display: block; width: 100%; margin: 4px 0 12px; }
+  .stack { display: block; margin-bottom: 10px; }
+  summary { cursor: pointer; }
+  .add { color: var(--green); } .del { color: var(--red); } .hunk { color: var(--accent); }
   footer { padding: 12px 24px 28px; display: flex; gap: 10px; align-items: center; color: var(--dim); }
 </style>
 
@@ -73,6 +100,44 @@
   <button id="prev">Previous</button><button id="next">Next</button><span id="page"></span>
 </footer>
 
+<dialog id="update" aria-labelledby="uTitle">
+  <div class="bar"><h2 id="uTitle"></h2><button id="uClose">Close</button><p id="uError" role="alert" hidden></p></div>
+  <section>
+    <p id="uStatus" role="status"></p>
+    <ul id="uChecks"></ul>
+    <div class="actions">
+      <button id="uRun" class="primary"></button>
+      <button id="uCancel">Cancel</button>
+      <button id="uDiscard">Discard</button>
+    </div>
+    <details id="uOptions" style="margin-top: 12px"><summary>Version check options</summary>
+      <p style="margin-top: 8px">The version check runs the main program with <code>--version</code>. Change this only if the package prints its version another way.</p>
+      <label class="stack">Command <input id="uVersionCmd" autocomplete="off" spellcheck="false"></label>
+      <label><input type="checkbox" id="uNoSmoke"> Skip the version check. The PR will not mention it.</label>
+    </details>
+  </section>
+  <section id="uLogBox"><details id="uLogDetails"><summary>Log</summary><pre id="uLog"></pre></details></section>
+  <section id="uTryBox">
+    <h3>Try it</h3>
+    <p>Runs a command with the new package in the Nix sandbox: no network, no access to your files, 60 seconds at most.</p>
+    <form id="uTry"><input id="uCommand" aria-label="Command" autocomplete="off" spellcheck="false"><button>Run</button></form>
+    <pre id="uOutput" hidden></pre>
+  </section>
+  <section id="uDiffBox"><h3>Changes</h3><p id="uLinks"></p><pre id="uDiff"></pre></section>
+  <section id="uPr">
+    <h3>Pull request preview</h3>
+    <p id="uTarget"></p>
+    <label class="stack"><input type="checkbox" id="uRan"> I ran it and checked that its programs basically work</label>
+    <label class="stack">Summary in your own words (optional, no LLM text)<textarea id="uSummary" rows="2"></textarea></label>
+    <pre id="uBody"></pre>
+    <form id="uSubmit" style="margin-top: 14px">
+      <p>This pushes to your fork and opens a public draft PR as you. By confirming you say that you read the changes and the changelog, and can answer for them. If an LLM helped with a fix, the commit needs an <code>Assisted-by:</code> line first.</p>
+      <label>Type <b id="uVersion" class="mono"></b> to confirm <input id="uConfirm" autocomplete="off" size="14"></label>
+      <button class="primary">Open draft PR</button>
+    </form>
+  </section>
+</dialog>
+
 <script>
 const $ = id => document.getElementById(id);
 const STATES = {
@@ -80,7 +145,7 @@ const STATES = {
   skipped: "Skipped by bot", current: "Nothing newer", untracked: "Not tracked",
 };
 const COLUMNS = [["attr", "Package"], [null, "In nixos-unstable"], [null, "Newest"], ["state", "r-ryantm status"],
-  ["eta", "Next r-ryantm run"], ["pr", "Open PR"]];
+  ["eta", "Next r-ryantm run"], ["pr", "Pull request"]];
 const PAGE = 100;
 
 // The view lives in the URL, so reload and bookmarks keep it.
@@ -110,13 +175,15 @@ function nextRun(r) {
     el("div", {className: "sub"}, `#${r.pos.toLocaleString()} in queue`)];
 }
 
+const updateButton = (r, label) => el("button", {onclick: () => openUpdate(r.attr)}, label);
+
 function pullRequest(r) {
   if (r.pr) return [link(`https://github.com/NixOS/nixpkgs/pull/${r.pr}`, `#${r.pr}`),
     el("div", {className: "sub", title: r.pr_title},
       `${r.pr_title.match(/(?:->|→) ([^\s;,]+)/)?.[1] || ""} by ${r.pr_author}${r.pr_draft ? ", draft" : ""}`)];
-  if (r.prepared?.pr_url) return [link(r.prepared.pr_url, "Submitted by you")];
-  if (r.prepared) return [el("div", {}, r.prepared.ok ? "Ready for your review" : "Local checks failed")];
-  return [];
+  if (r.prepared?.pr_url) return [updateButton(r, "Submitted")];
+  if (r.prepared) return [updateButton(r, r.prepared.ok ? "Review update" : "Checks failed")];
+  return r.newest ? [updateButton(r, "Update")] : [];
 }
 
 function renderRow(r) {
@@ -132,7 +199,7 @@ function renderRow(r) {
       r.state === "untracked" ? null : el("div", {className: "sub"}, ran)),
     el("td", {}, ...nextRun(r)),
     el("td", {}, ...pullRequest(r)));
-  tr.onclick = e => { if (!e.target.closest("a") && !getSelection().toString()) toggle(tr, name, r); };
+  tr.onclick = e => { if (!e.target.closest("a, td button:not(.attr)") && !getSelection().toString()) toggle(tr, name, r); };
   return tr;
 }
 
@@ -144,13 +211,12 @@ async function toggle(tr, name, r) {
   name.setAttribute("aria-expanded", "true");
   const file = (r.file || "").replace(/:(\d+)$/, "#L$1");
   const log = el("div", {}, r.state === "untracked" ? "" : "Loading r-ryantm log...");
-  const command = r.prepared && !r.prepared.pr_url ? (r.prepared.ok ? "submit" : "check") : "prepare";
   tr.after(el("tr", {className: "detail"}, el("td", {colSpan: COLUMNS.length},
     r.description ? el("p", {}, r.description) : null,
     r.maintainers?.trim() ? el("p", {}, "Maintainers: " + r.maintainers.trim().split(" ").join(", ")) : null,
     el("p", {}, link(r.homepage, "Homepage"), link(r.changelog, "Changelog"), link(r.newest_url, "Releases"),
       file ? link(`https://github.com/NixOS/nixpkgs/blob/master/${file}`, "Nix source") : null),
-    r.state === "pr" ? null : el("p", {}, el("code", {}, `./nixbump.py ${command} ${r.attr}`)),
+    r.newest || r.state === "pr" ? null : el("p", {}, updateButton(r, "Look for an update")),
     log)));
   if (r.state === "untracked") return;
   try {
@@ -161,12 +227,163 @@ async function toggle(tr, name, r) {
   } catch { log.textContent = "Could not load the log. Collapse and expand to retry."; }
 }
 
-function set(changes) {
-  Object.assign(view, {offset: ""}, changes);
+function remember(changes) {
+  Object.assign(view, changes);
   for (const k in view) if (!view[k]) delete view[k];
   history.replaceState(null, "", "#" + new URLSearchParams(view));
+}
+function set(changes) {
+  remember({offset: "", ...changes});
   load();
 }
+
+// ---- update dialog
+
+let shown = null, canAct = true, who = "", poll = 0, turnBody = 0;
+
+async function api(path, data) {
+  let res;
+  try {
+    res = await fetch(path, data && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
+  } catch { throw new Error("No answer. Your login may have expired: reload the page."); }
+  const out = await res.json().catch(() => ({error: `Server error ${res.status}. If a command was running it may have timed out.`}));
+  if (!res.ok || out.error) throw new Error(out.error || res.status);
+  return out;
+}
+
+function openUpdate(attr) {
+  shown = null;
+  for (const id of ["uSummary", "uConfirm", "uVersionCmd", "uCommand"]) $(id).value = "";
+  for (const id of ["uRan", "uNoSmoke"]) $(id).checked = false;
+  $("uOutput").hidden = true;
+  $("uTitle").textContent = attr;
+  $("uStatus").textContent = "Loading...";
+  fail();
+  for (const e of $("update").querySelectorAll("section:not(:first-of-type), #uRun, #uCancel, #uDiscard, #uOptions")) e.hidden = true;
+  $("uChecks").replaceChildren();
+  remember({update: attr});
+  if (!$("update").open) $("update").showModal();
+  refreshUpdate();
+}
+
+function fail(e) { $("uError").textContent = e ? e.message : ""; $("uError").hidden = !e; }
+
+async function refreshUpdate() {
+  clearTimeout(poll);
+  const attr = view.update;
+  if (!attr) return;
+  try {
+    const u = await api("/api/update?attr=" + encodeURIComponent(attr));
+    if (view.update === attr) renderUpdate(u);
+  } catch (e) { fail(e); }
+}
+
+function renderUpdate(u) {
+  const rec = u.record, running = u.job && u.job.code === null, failed = !running && !rec?.ok && u.log;
+  const wasRunning = shown?.job && shown.job.code === null;
+  const newResult = !shown || shown.record?.head !== rec?.head || (wasRunning && !running);
+  shown = u;
+  $("uTitle").textContent = rec ? rec.title : u.attr;
+  $("uStatus").textContent =
+    running ? `${u.job.cancelled ? "Stopping" : u.job.cmd === "check" ? "Testing" : "Preparing"}, started ${relative(u.job.started)}`
+    : rec?.pr_url ? "Submitted as a draft PR"
+    : u.changed ? "The worktree changed after the last test. Commit your changes there, then test again."
+    : rec?.ok ? "Checks passed. Review it below, then submit."
+    : rec && u.job?.cancelled ? "Cancelled before the checks finished."
+    : rec ? "Checks failed. The end of the log says why."
+    : u.has_tree ? "An unfinished attempt is in the way. Discard it first."
+    : u.job?.cancelled ? "Cancelled. Nothing was kept."
+    : failed ? "Could not prepare the update. The end of the log says why."
+    : "Not prepared yet. This bumps the version, builds the package and tests it on your machine. Nothing is submitted.";
+
+  $("uChecks").replaceChildren(...(rec && !running ? [
+    rec.pr_url ? el("li", {}, link(rec.pr_url, rec.pr_url.replace("https://github.com/", "")), " ", link(rec.review_url, "Review runs")) : null,
+    el("li", {}, rec.built ? "✓ Package builds" : "✗ Package does not build"),
+    rec.tests?.length ? el("li", {}, `✓ passthru.tests build: ${rec.tests.join(", ")}`) : rec.ok ? el("li", {}, "– Package has no passthru.tests") : null,
+    rec.smoke ? el("li", {}, `✓ ${rec.smoke} prints ${rec.new}`) : rec.ok ? el("li", {}, "– Version check did not run") : null,
+    rec.ok ? null : el("li", {}, "To fix it, edit ", el("code", {}, rec.tree), " on the server, commit, then test again."),
+  ].filter(Boolean) : []));
+
+  const act = canAct && !running && !rec?.pr_url;
+  $("uRun").hidden = !act || (!rec && u.has_tree);
+  $("uRun").textContent = rec ? "Test again" : "Prepare update";
+  $("uRun").className = rec?.ok && !u.changed ? "" : "primary";
+  $("uRun").disabled = !!u.busy;
+  $("uOptions").hidden = $("uRun").hidden;
+  $("uCancel").hidden = !running || !canAct;
+  $("uCancel").textContent = u.job?.cancelled ? "Force stop" : "Cancel";
+  $("uDiscard").hidden = running || !canAct || !(rec || u.has_tree);
+  $("uDiscard").textContent = rec?.pr_url ? "Remove local copy" : "Discard";
+  if (!canAct) fail(new Error(`Read-only: ${who} is not in NIXBUMP_ACCESS_EMAILS.`));
+  else if (u.busy) fail(new Error(`${u.busy} is running now. One update runs at a time.`));
+
+  $("uLogBox").hidden = !u.log;
+  if (newResult || running) $("uLogDetails").open = !!(running || failed);
+  const log = $("uLog"), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  if (log.textContent !== u.log) log.textContent = u.log;
+  if (atEnd || newResult) log.scrollTop = log.scrollHeight;
+
+  $("uTryBox").hidden = !(rec?.built && u.has_tree && canAct && !running);
+  if (rec?.main_program && !$("uCommand").value) $("uCommand").value = `${rec.main_program} --help`;
+
+  $("uDiffBox").hidden = !u.diff;
+  if (u.diff) {
+    $("uLinks").replaceChildren(...[link(rec.changelog, "Changelog"), link(rec.diff_url, "Upstream changes")].filter(Boolean));
+    $("uDiff").replaceChildren(...u.diff.split("\n").map(line => el("span", {className:
+      /^(\+\+\+|---|diff |index )/.test(line) ? "hunk" : line[0] === "+" ? "add" : line[0] === "-" ? "del" : line.startsWith("@@") ? "hunk" : ""}, line + "\n")));
+  }
+  $("uPr").hidden = !u.body;
+  if (u.body) {
+    $("uTarget").textContent = `Draft, ${u.branch} into NixOS/nixpkgs master. Title: ${rec.title}`;
+    $("uVersion").textContent = rec.new;
+    $("uSubmit").hidden = !act || u.changed;
+    previewBody();
+  }
+  if (running) poll = setTimeout(refreshUpdate, 2000);
+}
+
+async function previewBody() {
+  const turn = ++turnBody, params = new URLSearchParams({attr: view.update, summary: $("uSummary").value});
+  if ($("uRan").checked) params.set("ran", "1");
+  try {
+    const {body} = await api("/api/preview?" + params);
+    if (turn === turnBody) $("uBody").textContent = body;
+  } catch (e) { fail(e); }
+}
+
+async function act(button, path, data, done) {
+  fail();
+  button.disabled = true;
+  try { const out = await api(path, {attr: view.update, ...data}); done?.(out); }
+  catch (e) { button.disabled = false; return fail(e); }
+  button.disabled = false;
+  if (path !== "/api/try") await refreshUpdate();
+}
+
+$("uRun").onclick = e => act(e.target, shown.record ? "/api/check" : "/api/prepare",
+  {version_cmd: $("uVersionCmd").value, no_smoke: $("uNoSmoke").checked});
+$("uCancel").onclick = e => act(e.target, "/api/cancel");
+$("uDiscard").onclick = e => {
+  if (shown.record && !shown.record.pr_url && !confirm("Delete this worktree, with any changes you made in it?")) return;
+  act(e.target, "/api/discard");
+};
+$("uTry").onsubmit = e => {
+  e.preventDefault();
+  $("uOutput").hidden = false;
+  $("uOutput").textContent = "Running...";
+  act(e.submitter, "/api/try", {command: $("uCommand").value}, out => { $("uOutput").textContent = out.output; })
+    .then(() => { if (!$("uError").hidden) $("uOutput").hidden = true; });
+};
+$("uSubmit").onsubmit = e => {
+  e.preventDefault();
+  act(e.submitter, "/api/submit", {head: shown.record.head, confirm: $("uConfirm").value, summary: $("uSummary").value, ran: $("uRan").checked},
+    out => { if (!out.review_started) setTimeout(() => fail(new Error("The PR is open, but the review did not start. Start it from the Review runs page.")), 1500); });
+};
+let typingBody;
+$("uSummary").oninput = () => { clearTimeout(typingBody); typingBody = setTimeout(previewBody, 300); };
+$("uRan").onchange = previewBody;
+$("uClose").onclick = () => $("update").close();
+$("update").onclose = () => { clearTimeout(poll); remember({update: ""}); load(); };
 
 async function load() {
   const turn = ++latest;
@@ -177,6 +394,7 @@ async function load() {
     data = await res.json();
   } catch { $("updated").textContent = "Cannot reach nixbump. Is `nixbump.py serve` running?"; return; }
   if (turn !== latest) return;  // a newer request is on its way
+  [canAct, who] = [data.can_act, data.who];
   $("mineLabel").textContent = data.login ? `Packages I maintain (${data.login})` : "Packages I maintain";
   $("updated").textContent = data.updated ? `Data from ${relative(data.updated)}` : "First download running, takes a few minutes";
   if (!data.updated) setTimeout(load, 5000);
@@ -214,6 +432,6 @@ let typing;
 $("q").oninput = e => { clearTimeout(typing); typing = setTimeout(() => set({q: e.target.value}), 200); };
 $("mine").onchange = e => set({mine: e.target.checked ? "1" : ""});
 $("outdated").onchange = e => set({outdated: e.target.checked ? "1" : ""});
-load();
+load().then(() => { if (view.update) openUpdate(view.update); });
 </script>
 </html>

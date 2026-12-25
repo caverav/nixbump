@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """Track outdated nixpkgs packages and r-ryantm, and prepare update PRs. No LLM.
 
-  nixbump.py serve                 dashboard on http://127.0.0.1:8377
+  nixbump.py serve                 dashboard on http://127.0.0.1:8377; can do all of the below
   nixbump.py refresh               update the local cache once
   nixbump.py prepare [ATTR...]     bump, build and test in a worktree; submits nothing
                                    (default: every outdated package you maintain)
   nixbump.py check ATTR            re-test a worktree after you fixed it by hand
   nixbump.py submit ATTR           show you the diff, ask, open a draft PR, start nixpkgs-review-gha
 
-`submit` needs a person at a terminal on purpose. The nixpkgs automation policy
-forbids automated contributions without manual review:
+Submitting needs a person on purpose, at a terminal or in the dashboard. The nixpkgs
+automation policy forbids automated contributions without manual review:
 https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#automationai-policy
 
 Needs: git, gh (logged in), nix, brotli.
 Environment: NIXBUMP_NIXPKGS (clone with `origin` = your fork, `upstream` = NixOS),
-NIXBUMP_WORKTREES, NIXBUMP_CACHE.
+NIXBUMP_WORKTREES, NIXBUMP_CACHE. To serve it on another host name than localhost, put
+Cloudflare Access in front and set NIXBUMP_ACCESS_TEAM (you.cloudflareaccess.com),
+NIXBUMP_ACCESS_AUD (the application's audience tag) and NIXBUMP_ACCESS_EMAILS (who may
+prepare and submit updates, separated by spaces).
 """
 
 import argparse
+import base64
 import datetime as dt
+import hashlib
 import itertools
 import json
 import os
@@ -27,6 +32,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -45,6 +51,11 @@ NIXPKGS = pathlib.Path(os.environ.get("NIXBUMP_NIXPKGS", HOME / "nixpkgs/nixpkgs
 WORKTREES = pathlib.Path(os.environ.get("NIXBUMP_WORKTREES", HOME / "prs/worktrees"))
 CACHE = pathlib.Path(os.environ.get("NIXBUMP_CACHE", HOME / ".cache/nixbump"))
 PREPARED = CACHE / "prepared"
+JOBS = CACHE / "jobs"
+
+ACCESS_TEAM = os.environ.get("NIXBUMP_ACCESS_TEAM", "")
+ACCESS_AUD = os.environ.get("NIXBUMP_ACCESS_AUD", "")
+ACCESS_EMAILS = os.environ.get("NIXBUMP_ACCESS_EMAILS", "").lower().split()
 
 REPO = "https://github.com/caverav/nixbump"
 LOGS = "https://nixpkgs-update-logs.nixos.org"
@@ -462,32 +473,259 @@ def latest_log(conn, attr):
     return {"url": base + names[-1], "tail": "\n".join(lines[-40:])}
 
 
+# Updates started from the dashboard run as `nixbump.py prepare|check ATTR` in the background.
+# ponytail: one at a time, because a build already uses every core
+JOB = None
+JOB_LOCK = threading.Lock()
+
+
+def running_job():
+    return JOB if JOB and JOB["proc"].poll() is None else None
+
+
+def start_job(cmd, attr, data):
+    global JOB
+    options = []
+    if version_cmd := str(data.get("version_cmd") or "").strip():
+        options.append(f"--version-cmd={version_cmd}")
+    if data.get("no_smoke"):
+        options.append("--no-smoke")
+    with JOB_LOCK:
+        if busy := running_job():
+            raise RuntimeError(f"{busy['attr']} is still running. Wait for it or cancel it.")
+        JOBS.mkdir(parents=True, exist_ok=True)
+        with open(JOBS / f"{attr}.log", "wb") as log:
+            proc = subprocess.Popen(
+                [sys.executable, "-u", __file__, cmd, *options, attr], stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        JOB = {"attr": attr, "cmd": cmd, "proc": proc, "started": int(time.time()), "cancelled": False}
+
+
+def cancel_job(attr, _):
+    job = running_job()
+    if not job or job["attr"] != attr:
+        raise RuntimeError("nothing is running")
+    # Ctrl-C first, so that `prepare` removes its worktree; the second time, make it stop.
+    os.killpg(job["proc"].pid, signal.SIGKILL if job["cancelled"] else signal.SIGINT)
+    job["cancelled"] = True
+
+
+def discard(attr, _):
+    with JOB_LOCK:
+        if (busy := running_job()) and busy["attr"] == attr:
+            raise RuntimeError("cancel the running job first")
+        if (tree := tree_path(attr)).exists():
+            run("git", "worktree", "remove", "--force", tree, cwd=NIXPKGS)
+        record_path(attr).unlink(missing_ok=True)
+        (JOBS / f"{attr}.log").unlink(missing_ok=True)
+
+
+# Also inside the Nix sandbox, see SMOKE. Nix can be set to fall back to no sandbox, hence the guard.
+TRY = """{ tree, attr, command }:
+let
+  pkgs = import (/. + tree) { };
+  package = pkgs.lib.getAttrFromPath (pkgs.lib.splitString "." attr) pkgs;
+in
+pkgs.runCommand "nixbump-try" { nativeBuildInputs = [ package ]; inherit command; } ''
+  if [ -e /home ]; then echo "refusing to run outside the Nix sandbox"; exit 1; fi
+  export HOME=$TMPDIR
+  status=0
+  timeout 60 bash -c "$command" > $out 2>&1 < /dev/null || status=$?
+  echo "[exit status $status]" >> $out
+''"""
+
+
+def try_command(attr, data):
+    info = load_record(attr)
+    command = str(data.get("command") or "").strip()
+    if not info.get("built") or not command:
+        raise RuntimeError("build the package first" if command else "enter a command")
+    out = run(
+        "nix", "build", "--no-link", "--print-out-paths", "--impure", "--expr", TRY, "--argstr", "tree", info["tree"],
+        "--argstr", "attr", attr, "--argstr", "command", command, capture=True,
+    )
+    return {"output": tail(out, 20_000)}
+
+
+def submit_from_dashboard(attr, data):
+    with JOB_LOCK:  # also stops a double click from opening two PRs
+        if (busy := running_job()) and busy["attr"] == attr:
+            raise RuntimeError("wait for the running job")
+        info = ready_to_submit(attr)
+        if data.get("head") != info["head"]:
+            raise RuntimeError("the update changed since you opened it; review it again")
+        if str(data.get("confirm")).strip() != info["new"]:
+            raise RuntimeError(f"type {info['new']} to confirm; nothing was sent")
+        body = compose(info, str(data.get("summary") or "").strip(), data.get("ran") is True)
+        return {"review_started": open_draft_pr(info, body)}
+
+
+def tail(path, size=64_000):
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(os.path.getsize(path) - size, 0))
+            text = f.read().decode(errors="replace")
+    except FileNotFoundError:
+        return ""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def update_view(attr):
+    """Everything the update dialog shows."""
+    job = JOB if JOB and JOB["attr"] == attr else None
+    busy = running_job()
+    view = {
+        "attr": attr, "log": tail(JOBS / f"{attr}.log"), "has_tree": tree_path(attr).exists(),
+        "busy": busy["attr"] if busy and busy is not job else None,
+        "job": job and {
+            "cmd": job["cmd"], "started": job["started"], "cancelled": job["cancelled"], "code": job["proc"].poll(),
+        },
+    }
+    if (job and job["proc"].poll() is None) or not record_path(attr).exists():
+        return view
+    info = view["record"] = load_record(attr)
+    if view["has_tree"]:
+        view["changed"] = info["ok"] and changed_since_test(info)
+        view["diff"] = run(
+            "git", "log", "--reverse", "--stat", "-p", f"{info['base']}..HEAD", cwd=info["tree"], capture=True
+        )[:300_000]
+        view["branch"] = f"{login(db())}:{branch_name(info)}"
+        if info["ok"]:
+            view["body"] = compose(info)
+    return view
+
+
+ACCESS_KEYS = {}
+ACCESS_KEYS_READ = 0
+
+
+def access_key(kid):
+    """Cloudflare rotates its keys: read them again for an unknown one, at most once a minute."""
+    global ACCESS_KEYS, ACCESS_KEYS_READ
+    if kid not in ACCESS_KEYS and time.time() - ACCESS_KEYS_READ > 60:
+        ACCESS_KEYS_READ = time.time()
+        with fetch(f"https://{ACCESS_TEAM}/cdn-cgi/access/certs") as resp:
+            ACCESS_KEYS = {k["kid"]: (unbase64(k["n"]), unbase64(k["e"])) for k in json.load(resp)["keys"]}
+    n, e = ACCESS_KEYS[kid]
+    return int.from_bytes(n, "big"), int.from_bytes(e, "big")
+
+
+def unbase64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def access_email(token):
+    """The email in a Cloudflare Access token, or None unless Cloudflare signed it for this application."""
+    if not (ACCESS_TEAM and ACCESS_AUD and token):
+        return None
+    try:
+        signed, _, signature = token.rpartition(".")
+        header, claims = (json.loads(unbase64(part)) for part in signed.split("."))
+        n, e = access_key(header["kid"])
+        size = (n.bit_length() + 7) // 8
+        # RS256: rebuild the only valid padded SHA-256 block and compare all of it
+        digest = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(signed.encode()).digest()
+        expected = b"\0\1" + b"\xff" * (size - len(digest) - 3) + b"\0" + digest
+        signature = unbase64(signature)
+        valid = (
+            header["alg"] == "RS256"
+            and len(signature) == size
+            and pow(int.from_bytes(signature, "big"), e, n).to_bytes(size, "big") == expected
+            and claims["iss"] == f"https://{ACCESS_TEAM}"
+            and ACCESS_AUD in claims["aud"]
+            and claims["exp"] > time.time()
+        )
+        return claims["email"].lower() if valid else None
+    except (ValueError, KeyError, TypeError, AttributeError, OSError) as e:
+        print(f"access token refused: {type(e).__name__}", file=sys.stderr, flush=True)
+        return None
+
+
+ACTIONS = {
+    "/api/prepare": lambda attr, data: start_job("prepare", attr, data),
+    "/api/check": lambda attr, data: start_job("check", attr, data),
+    "/api/cancel": cancel_job,
+    "/api/discard": discard,
+    "/api/try": try_command,
+    "/api/submit": submit_from_dashboard,
+}
+
+
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        url = urllib.parse.urlsplit(self.path)
-        params = dict(urllib.parse.parse_qsl(url.query))
-        kind = "application/json"
-        try:
-            if url.path == "/":
-                kind = "text/html; charset=utf-8"
-                body = pathlib.Path(__file__).with_name("index.html").read_bytes()
-            elif url.path == "/api/rows":
-                body = json.dumps(query_rows(db(), params)).encode()
-            elif url.path == "/api/log":
-                body = json.dumps(latest_log(db(), params.get("attr", ""))).encode()
-            else:
-                return self.send_error(404)
-        except Exception as e:
-            traceback.print_exc()
-            return self.send_error(500, type(e).__name__)
-        self.send_response(200)
+    def who(self):
+        """'local', or the email that Cloudflare Access verified, or None for nobody."""
+        port = self.server.server_port
+        if self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}") and "Cf-Ray" not in self.headers:
+            return "local"
+        return access_email(self.headers.get("Cf-Access-Jwt-Assertion"))
+
+    def reply(self, body, status=200, kind="application/json"):
+        if kind == "application/json":
+            body = json.dumps(body).encode()
+        self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        params = dict(urllib.parse.parse_qsl(url.query))
+        attr = params.get("attr", "")
+        who = self.who()
+        if not who:
+            return self.reply({"error": "Cloudflare Access login could not be verified"}, 403)
+        try:
+            if url.path == "/":
+                page = pathlib.Path(__file__).with_name("index.html").read_bytes()
+                self.reply(page, kind="text/html; charset=utf-8")
+            elif url.path == "/api/rows":
+                me = {"who": who, "can_act": who == "local" or who in ACCESS_EMAILS}
+                self.reply({**query_rows(db(), params), **me})
+            elif url.path == "/api/log":
+                self.reply(latest_log(db(), attr))
+            elif url.path == "/api/update" and known(attr):
+                self.reply(update_view(attr))
+            elif url.path == "/api/preview" and known(attr):
+                self.reply({"body": compose(load_record(attr), params.get("summary", "").strip(), "ran" in params)})
+            else:
+                self.reply({"error": "Not found"}, 404)
+        except Exception as e:
+            traceback.print_exc()
+            self.reply({"error": describe(e)}, 500)
+
+    def do_POST(self):
+        who, host = self.who(), self.headers.get("Host")
+        if who != "local" and who not in ACCESS_EMAILS:
+            return self.reply({"error": f"{who or 'This login'} may not run updates"}, 403)
+        # Other websites must not be able to use your login: browsers always send the real Origin.
+        if self.headers.get("Origin") != f"{'http' if who == 'local' else 'https'}://{host}":
+            return self.reply({"error": "Request from another site refused"}, 403)
+        length = int(self.headers.get("Content-Length") or 0)
+        if self.headers.get("Content-Type") != "application/json" or not 0 < length <= 65536:
+            return self.reply({"error": "Expected a small JSON body"}, 400)
+        try:
+            data = json.loads(self.rfile.read(length))
+            attr, action = data["attr"], ACTIONS.get(self.path)
+            if not action or not known(attr):
+                return self.reply({"error": "Not found"}, 404)
+            print(f"{who}: {self.path} {attr}", file=sys.stderr, flush=True)
+            self.reply(action(attr, data) or {})
+        except (RuntimeError, subprocess.CalledProcessError) as e:
+            self.reply({"error": describe(e)}, 409)
+        except Exception as e:
+            traceback.print_exc()
+            self.reply({"error": type(e).__name__}, 500)
+
     def log_message(self, *_):
         pass
+
+
+def known(attr):
+    found = db().execute("SELECT 1 FROM row WHERE attr = ?", (attr,)).fetchone()
+    return bool(found and ATTR_RE.fullmatch(attr))
 
 
 def serve(port):
@@ -519,19 +757,33 @@ def serve(port):
 def run(*cmd, cwd=None, capture=False, check=True):
     shown = [c if "\n" not in c else c.splitlines()[0] + " ..." for c in map(str, cmd)]
     print("$", shlex.join(shown), file=sys.stderr, flush=True)
-    out = subprocess.PIPE if capture else None
-    p = subprocess.run(list(map(str, cmd)), cwd=cwd, stdout=out, text=True, check=check)
+    pipe = subprocess.PIPE if capture else None
+    p = subprocess.run(list(map(str, cmd)), cwd=cwd, stdout=pipe, stderr=pipe, text=True)
+    if capture:
+        print(p.stderr, end="", file=sys.stderr, flush=True)
+    if check:
+        p.check_returncode()
     return p.stdout.strip() if capture else p.returncode == 0
+
+
+def describe(e):
+    if isinstance(e, subprocess.CalledProcessError):
+        return f"`{shlex.join(map(str, e.cmd[:6]))} ...` failed" + (f": {e.stderr.strip()[-500:]}" if e.stderr else "")
+    return str(e) if isinstance(e, RuntimeError) else type(e).__name__
 
 
 def record_path(attr):
     return PREPARED / f"{attr}.json"
 
 
+def tree_path(attr):
+    return WORKTREES / f"nixbump-{attr}"
+
+
 def load_record(attr):
     path = record_path(attr)
     if not path.exists():
-        die(f"{attr} is not prepared. Run: nixbump.py prepare {attr}")
+        raise RuntimeError(f"{attr} is not prepared. Run: nixbump.py prepare {attr}")
     return json.loads(path.read_text())
 
 
@@ -580,7 +832,7 @@ def prepare(attr, version_cmd=None, smoke=True):
         raise RuntimeError(f"unsupported attribute name {attr!r}")
     if existing := open_prs(attr):
         raise RuntimeError(f"open PR already exists: {existing[0]}")
-    tree = WORKTREES / f"nixbump-{attr}"
+    tree = tree_path(attr)
     if tree.exists():
         raise RuntimeError(
             f"{tree} exists. Fix it and run `check {attr}`, or drop it with: "
@@ -635,7 +887,7 @@ def check(attr, version_cmd=None, smoke=True):
     """Build and test exactly what is committed in the worktree, and record the result."""
     info = load_record(attr)
     tree = info["tree"]
-    info.update(ok=False, tests=[], smoke=None)
+    info.update(ok=False, built=False, tests=[], smoke=None)
     save_record(info)
     if run("git", "status", "--porcelain", cwd=tree, capture=True):
         raise RuntimeError(f"uncommitted changes in {tree}; commit them first")
@@ -644,6 +896,8 @@ def check(attr, version_cmd=None, smoke=True):
     fix = f"Fix it in {tree}, commit, then run: nixbump.py check {attr}"
     if not run("nix", "build", "-L", "--no-link", "-f", tree, attr, check=False):
         raise RuntimeError(f"build failed. {fix}")
+    info.update(built=True, main_program=pkg["mainProgram"])
+    save_record(info)
     tests = [f"{attr}.tests.{t}" for t in pkg["tests"]]
     if tests and not run("nix", "build", "-L", "--no-link", "-f", tree, *tests, check=False):
         raise RuntimeError(f"passthru.tests failed. {fix}")
@@ -689,30 +943,65 @@ def pr_body(template, info, system, summary="", ran_by_hand=False):
     return body
 
 
+def compose(info, summary="", ran_by_hand=False):
+    system = f"{platform.machine()}-{platform.system().lower()}"
+    template = pathlib.Path(info["tree"], ".github/PULL_REQUEST_TEMPLATE.md").read_text()
+    return pr_body(template, info, system, summary, ran_by_hand)
+
+
+def branch_name(info):
+    return f"{info['attr']}-{info['new']}"
+
+
+def changed_since_test(info):
+    dirty = run("git", "status", "--porcelain", cwd=info["tree"], capture=True)
+    return bool(dirty) or run("git", "rev-parse", "HEAD", cwd=info["tree"], capture=True) != info["head"]
+
+
+def ready_to_submit(attr):
+    info = load_record(attr)
+    if info.get("pr_url"):
+        raise RuntimeError(f"already submitted: {info['pr_url']}")
+    if not info["ok"]:
+        raise RuntimeError(f"checks have not passed. Run: nixbump.py check {attr}")
+    if changed_since_test(info):
+        raise RuntimeError(f"worktree changed after testing. Commit, then run: nixbump.py check {attr}")
+    if existing := open_prs(attr):
+        raise RuntimeError(f"open PR already exists: {existing[0]}")
+    return info
+
+
+def open_draft_pr(info, body):
+    """Push, open the PR and start the review. Only call this after a person confirmed."""
+    # ponytail: always targets master. If CI labels it a mass rebuild, retarget to staging by hand.
+    user, tree = login(db()), info["tree"]
+    run("git", "push", "origin", f"HEAD:refs/heads/{branch_name(info)}", cwd=tree, capture=True)
+    url = run(
+        "gh", "pr", "create", "--draft", "-R", "NixOS/nixpkgs", "--base", "master",
+        "--head", f"{user}:{branch_name(info)}", "--title", info["title"], "--body", body, cwd=tree, capture=True,
+    ).splitlines()[-1]
+    # on-success=nothing: marking ready, approving and merging stay manual, as the policy requires
+    review = [
+        "gh", "workflow", "run", "review.yml", "-R", f"{user}/nixpkgs-review-gha",
+        "-f", f"pr={url.rsplit('/', 1)[-1]}", "-f", "on-success=nothing",
+    ]
+    info.update(pr_url=url, review_url=f"https://github.com/{user}/nixpkgs-review-gha/actions", review=shlex.join(review))
+    save_record(info)
+    return run(*review, check=False)
+
+
 def submit(attr):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         die("submit needs a person at a terminal: nixpkgs policy requires manual review")
-    info = load_record(attr)
+    info = ready_to_submit(attr)
     tree = info["tree"]
-    if info.get("pr_url"):
-        die(f"already submitted: {info['pr_url']}")
-    if not info["ok"]:
-        die(f"checks have not passed. Run: nixbump.py check {attr}")
-    dirty = run("git", "status", "--porcelain", cwd=tree, capture=True)
-    if dirty or run("git", "rev-parse", "HEAD", cwd=tree, capture=True) != info["head"]:
-        die(f"worktree changed after testing. Commit, then run: nixbump.py check {attr}")
-    if existing := open_prs(attr):
-        die(f"open PR already exists: {existing[0]}")
-
     run("git", "--paginate", "log", "--reverse", "--stat", "-p", f"{info['base']}..HEAD", cwd=tree)
     print(f"\nChangelog:     {info['changelog'] or 'none in meta.changelog, look for it upstream'}")
     print(f"Upstream diff: {info['diff_url'] or 'not available'}")
     print(f"Try it:        nix shell -f {tree} {attr}\n")
     ran = input("Did you run it yourself and check that its binaries basically work? [y/N] ").strip().lower() == "y"
     summary = input("Summary in your own words (optional, no LLM text): ").strip()
-    system = f"{platform.machine()}-{platform.system().lower()}"
-    template = pathlib.Path(tree, ".github/PULL_REQUEST_TEMPLATE.md").read_text()
-    body = pr_body(template, info, system, summary, ran)
+    body = compose(info, summary, ran)
     user = login(db())
     print(f"\n--- {info['title']}\n{body}\n---")
     print(f"This pushes to {user}/nixpkgs and opens a public draft PR as {user}.")
@@ -721,26 +1010,13 @@ def submit(attr):
     if input(f"Type the new version ({info['new']}) to confirm: ").strip() != info["new"]:
         die("not confirmed, nothing was sent")
 
-    # ponytail: always targets master. If CI labels it a mass rebuild, retarget to staging by hand.
-    branch = f"{attr}-{info['new']}"
-    run("git", "push", "origin", f"HEAD:refs/heads/{branch}", cwd=tree)
-    url = run(
-        "gh", "pr", "create", "--draft", "-R", "NixOS/nixpkgs", "--base", "master",
-        "--head", f"{user}:{branch}", "--title", info["title"], "--body", body, cwd=tree, capture=True,
-    ).splitlines()[-1]
-    info["pr_url"] = url
-    save_record(info)
-    number = url.rsplit("/", 1)[-1]
-    repo = f"{user}/nixpkgs-review-gha"
-    # on-success=nothing: marking ready, approving and merging stay manual, as the policy requires
-    review = ["gh", "workflow", "run", "review.yml", "-R", repo, "-f", f"pr={number}", "-f", "on-success=nothing"]
-    print(f"\nDraft PR: {url}")
-    if run(*review, check=False):
-        print(f"Review:   https://github.com/{repo}/actions")
+    started = open_draft_pr(info, body)
+    print(f"\nDraft PR: {info['pr_url']}")
+    if started:
+        print(f"Review:   {info['review_url']}")
     else:
-        print(f"Review did not start. If the workflow is disabled: gh workflow enable review.yml -R {repo}")
-        print(f"Then: {shlex.join(review)}")
-    print(f"After you read the results: gh pr ready {number} -R NixOS/nixpkgs")
+        print(f"Review did not start. Enable the workflow at {info['review_url']}, then run: {info['review']}")
+    print("After you read the results, mark the PR ready on GitHub.")
 
 
 def prepare_many(attrs, version_cmd, smoke):
@@ -757,10 +1033,8 @@ def prepare_many(attrs, version_cmd, smoke):
         try:
             prepare(attr, version_cmd, smoke)
         except (RuntimeError, subprocess.CalledProcessError) as e:
-            if isinstance(e, subprocess.CalledProcessError):
-                e = f"`{shlex.join(e.cmd[:6])} ...` failed, see its output above"
             failed[attr] = e
-            print(f"\n{attr}: {e}", file=sys.stderr)
+            print(f"\n{attr}: {describe(e)}", file=sys.stderr)
     if failed:
         die(f"{len(failed)} of {len(attrs)} not ready: {', '.join(failed)}")
 
@@ -783,13 +1057,13 @@ def main():
         refresh()
     elif args.cmd == "prepare":
         prepare_many(args.attr, args.version_cmd, not args.no_smoke)
-    elif args.cmd == "check":
-        try:
+    try:
+        if args.cmd == "check":
             check(args.attr[0], args.version_cmd, not args.no_smoke)
-        except (RuntimeError, subprocess.CalledProcessError) as e:
-            die(e)
-    else:
-        submit(args.attr)
+        elif args.cmd == "submit":
+            submit(args.attr)
+    except (RuntimeError, subprocess.CalledProcessError) as e:
+        die(describe(e))
 
 
 if __name__ == "__main__":

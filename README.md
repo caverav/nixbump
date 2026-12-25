@@ -14,7 +14,9 @@ The estimate is the package's position in r-ryantm's real queue divided by its p
 
 "Newest" comes from the GitHub and Repology data r-ryantm uses, and is sometimes wrong.
 
-## Update PRs
+**Update** next to a package opens a panel that does the whole job: prepare the update and follow the log, run commands with the new package, read the diff, preview the exact PR text, and submit it after you type the version to confirm. One update runs at a time.
+
+## Update PRs from the terminal
 
 ```
 ./nixbump.py prepare            # every outdated package you maintain, or name some
@@ -26,7 +28,7 @@ The estimate is the package's position in r-ryantm's real queue divided by its p
 
 `submit` shows you the diff and the PR text and asks you to confirm. Then it pushes to your fork, opens a draft PR that discloses the automation, and starts [nixpkgs-review-gha](https://github.com/Defelo/nixpkgs-review-gha) in your fork with `on-success=nothing`. Marking the PR ready is up to you.
 
-It only works at a terminal, because the [nixpkgs automation policy](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#automationai-policy) does not allow automated contributions without manual review. PRs always target `master`; retarget mass rebuilds to `staging` yourself.
+Both ways need a person to confirm, because the [nixpkgs automation policy](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#automationai-policy) does not allow automated contributions without manual review. PRs always target `master`; retarget mass rebuilds to `staging` yourself.
 
 ## Setup
 
@@ -37,6 +39,18 @@ Needs Python 3.12, `git`, `nix`, `brotli`, and `gh` (logged in). The dashboard a
 | `NIXBUMP_NIXPKGS` | `~/nixpkgs/nixpkgs` | clone with `origin` = your fork and `upstream` = NixOS/nixpkgs |
 | `NIXBUMP_WORKTREES` | `~/prs/worktrees` | about 450 MB per prepared package |
 | `NIXBUMP_CACHE` | `~/.cache/nixbump` | |
+
+## Serving it to yourself on the internet
+
+The dashboard can push to GitHub as you, so it answers only on `localhost` by default. To reach it from elsewhere, put it behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/) with a tunnel to `http://127.0.0.1:8377`, and set:
+
+| Variable | |
+| --- | --- |
+| `NIXBUMP_ACCESS_TEAM` | your team domain, `you.cloudflareaccess.com` |
+| `NIXBUMP_ACCESS_AUD` | the application's audience (AUD) tag |
+| `NIXBUMP_ACCESS_EMAILS` | who may prepare and submit updates, separated by spaces; others can only look |
+
+nixbump checks Cloudflare's signature on every request itself, so a mistake in the Access setup shows an error instead of your dashboard.
 
 Tests: `python3 test_nixbump.py`
 

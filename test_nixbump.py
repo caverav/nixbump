@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Run: python3 test_nixbump.py"""
+import base64
+import hashlib
 import io
 import json
 import os
@@ -8,6 +10,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
 
 import nixbump as n
 
@@ -106,4 +112,81 @@ assert body.count("[x]") == 5 and "[ ] Ran `nixpkgs-review`" in body
 p = subprocess.run([sys.executable, n.__file__, "submit", "hello"], input="1.1\n", capture_output=True, text=True,
                    env={**os.environ, "NIXBUMP_CACHE": "/nonexistent"})
 assert p.returncode and "manual review" in p.stderr
+# Dashboard access. Two Mersenne primes make a throwaway RSA key, so tokens can be signed here.
+P, Q, E = 2**521 - 1, 2**607 - 1, 65537
+SIZE = ((P * Q).bit_length() + 7) // 8
+b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def token(kid="k", alg="RS256", d=pow(E, -1, (P - 1) * (Q - 1)), **claims):
+    claims = {"iss": "https://team.example", "aud": ["app"], "exp": time.time() + 60, "email": "Me@example.org", **claims}
+    signed = b64(json.dumps({"alg": alg, "kid": kid}).encode()) + "." + b64(json.dumps(claims).encode())
+    digest = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(signed.encode()).digest()
+    block = b"\0\1" + b"\xff" * (SIZE - len(digest) - 3) + b"\0" + digest
+    return signed + "." + b64(pow(int.from_bytes(block, "big"), d, P * Q).to_bytes(SIZE, "big"))
+
+
+n.ACCESS_TEAM, n.ACCESS_AUD, n.ACCESS_EMAILS = "team.example", "app", ["me@example.org"]
+n.ACCESS_KEYS, n.ACCESS_KEYS_READ = {"k": ((P * Q).to_bytes(SIZE, "big"), b"\1\0\1")}, time.time()
+good = token()
+assert n.access_email(good) == "me@example.org"
+head, claims, signature = good.split(".")
+other = token(email="evil@example.org").split(".")[1]
+for bad in [None, "", "x", "x.y.z", f"{head}.{claims}.", f"{head}.{other}.{signature}", token(d=3), token(kid="unknown"),
+            token(alg="none"), token(alg="HS256"), token(aud=["another app"]), token(iss="https://evil.example"),
+            token(exp=time.time() - 1), token(email=None)]:
+    assert n.access_email(bad) is None, bad
+
+with tempfile.TemporaryDirectory() as tmp:
+    n.CACHE = pathlib.Path(tmp)
+    n.PREPARED, n.JOBS, n.WORKTREES = n.CACHE / "prepared", n.CACHE / "jobs", n.CACHE / "trees"
+    with n.db() as conn:
+        conn.execute("INSERT INTO row (attr, state, maintainers) VALUES ('hello', 'waiting', ' me ')")
+    calls = []
+    n.ACTIONS["/api/prepare"] = lambda attr, data: calls.append(attr)
+    server = n.ThreadingHTTPServer(("127.0.0.1", 0), n.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    local = f"127.0.0.1:{server.server_port}"
+
+    def ask(path, host=local, body=None, **headers):
+        headers = {k.replace("_", "-"): v for k, v in {"Host": host, **headers}.items()}
+        req = urllib.request.Request(f"http://{local}{path}", body and json.dumps(body).encode(), headers)
+        try:
+            return urllib.request.urlopen(req).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    site, jwt = "nix.example.org", "Cf_Access_Jwt_Assertion"
+    for path in ("/", "/api/rows", "/api/update?attr=hello"):
+        assert ask(path) == 200 and ask(path, site, **{jwt: good}) == 200, path
+        assert ask(path, site) == ask(path, site, **{jwt: "x.y.z"}) == ask(path, "evil.example") == 403, path
+        assert ask(path, Cf_Ray="1") == 403, path  # came through Cloudflare, so not local
+    assert ask("/api/update?attr=../x") == 404
+
+    post = lambda host=local, body={"attr": "hello"}, **h: ask("/api/prepare", host, body, **{"Content_Type": "application/json", **h})
+    assert post() == 403  # no Origin
+    assert post(Origin="https://evil.example") == post(Origin="null") == 403
+    assert post(site, Origin=f"https://{site}") == 403  # not logged in
+    assert post(site, Origin="https://evil.example", **{jwt: good}) == 403
+    assert post(site, Origin=f"https://{site}", **{jwt: token(email="guest@example.org")}) == 403
+    assert post(Origin=f"http://{local}", Content_Type="text/plain") == 400
+    assert post(body={"attr": "--help"}, Origin=f"http://{local}") == 404
+    assert calls == []
+    assert post(Origin=f"http://{local}") == post(site, Origin=f"https://{site}", **{jwt: good}) == 200
+    assert calls == ["hello", "hello"]
+
+    # Submitting needs passed checks, the reviewed commit, and the typed version.
+    sent = []
+    n.changed_since_test, n.open_prs, n.compose = lambda info: False, lambda attr: [], lambda *a: "body"
+    n.open_draft_pr = lambda info, body: sent.append(info["attr"]) or True
+    record = {"attr": "hello", "old": "1.0", "new": "1.1", "ok": True, "head": "abc", "tree": tmp}
+    for change, data in [({"ok": False}, {}), ({"pr_url": "u"}, {}), ({}, {"head": "old"}), ({}, {"confirm": "yes"}), ({}, {"confirm": None})]:
+        n.save_record({**record, **change})
+        try:
+            n.submit_from_dashboard("hello", {"head": "abc", "confirm": "1.1", **data})
+            raise SystemExit(f"must refuse {change} {data}")
+        except RuntimeError:
+            assert sent == []
+    n.save_record(record)
+    assert n.submit_from_dashboard("hello", {"head": "abc", "confirm": "1.1"}) == {"review_started": True} and sent == ["hello"]
 print("ok")
