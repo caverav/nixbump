@@ -578,10 +578,7 @@ def read_file(info, name):
 def load_for_edit(attr):
     if (busy := running_job()) and busy["attr"] == attr:
         raise RuntimeError("wait for the running job")
-    info = load_record(attr)
-    if info.get("pr_url"):
-        raise RuntimeError("already submitted; push further changes to the PR's branch yourself")
-    return info
+    return load_record(attr)
 
 
 def commits(info):
@@ -681,6 +678,67 @@ def save_file(attr, data):
         return read_file(info, name)
 
 
+def pr_number(info):
+    return info["pr_url"].rsplit("/", 1)[-1]
+
+
+def pr_status(info):
+    """The PR as it is on GitHub now, with the newest nixpkgs-review report and run."""
+    user = login(db())
+    pr = json.loads(run("gh", "pr", "view", info["pr_url"], "--json", "state,isDraft,headRefOid,comments", capture=True))
+    report = None
+    for c in pr["comments"]:
+        # Read the report itself: the workflow run also counts as successful when packages failed to build.
+        found = re.match(r"## :(\w+): `nixpkgs-review` result.*?^Commit: \[`([0-9a-f]{40})`", c["body"], re.S | re.M)
+        if found and (c["author"] or {}).get("login") in (user, "nixpkgs-review-gha"):
+            report = {"ok": found[1] == "white_check_mark", "current": found[2] == pr["headRefOid"], "url": c["url"]}
+    runs = json.loads(run(
+        "gh", "run", "list", "-R", f"{user}/nixpkgs-review-gha", "--workflow", "review.yml", "--limit", "30",
+        "--json", "displayTitle,status,url", capture=True,
+    ))
+    mine = [r for r in runs if re.search(rf"#{pr_number(info)}\b", r["displayTitle"])]
+    return {
+        "state": pr["state"], "draft": pr["isDraft"], "head": pr["headRefOid"], "report": report,
+        "running": next((r["url"] for r in mine if r["status"] != "completed"), None),
+    }
+
+
+def require_open(info):
+    if not info.get("pr_url"):
+        raise RuntimeError("not submitted yet")
+    pr = pr_status(info)
+    if pr["state"] != "OPEN":
+        raise RuntimeError(f"the PR is {pr['state'].lower()}")
+    return pr
+
+
+def push(attr, data):
+    """Replace the PR's commits with the tested ones from the worktree."""
+    with JOB_LOCK:
+        info = load_for_edit(attr)
+        pr, tree = require_open(info), info["tree"]
+        if not info["ok"] or changed_since_test(info):
+            raise RuntimeError("test your changes before you push them")
+        if data.get("head") != info["head"]:
+            raise RuntimeError("the update changed since you opened it; review it again")
+        if pr["head"] == info["head"]:
+            raise RuntimeError("the PR has these commits already")
+        if not run("git", "cat-file", "-e", pr["head"], cwd=tree, check=False):
+            raise RuntimeError("someone else pushed to this PR. Get their commits in a terminal first; nothing was pushed")
+        branch = f"refs/heads/{branch_name(info)}"
+        run("git", "push", f"--force-with-lease={branch}:{pr['head']}", "origin", f"HEAD:{branch}", cwd=tree, capture=True)
+        return {"note": "Pushed. Run the review again to get a report for the new commits."}
+
+
+def review(attr, _):
+    with JOB_LOCK:
+        info = load_for_edit(attr)
+        if (pr := require_open(info))["running"]:
+            raise RuntimeError(f"a review of this PR is running already: {pr['running']}")
+        run(*review_command(info), capture=True)
+        return {"note": "Review started. It comments on the PR when it is done."}
+
+
 def submit_from_dashboard(attr, data):
     with JOB_LOCK:  # also stops a double click from opening two PRs
         if (busy := running_job()) and busy["attr"] == attr:
@@ -723,18 +781,27 @@ def update_view(attr):
     if (job and job["proc"].poll() is None) or not record_path(attr).exists():
         return view
     info = view["record"] = load_record(attr)
+    if info.get("pr_url"):
+        try:
+            view["pr"] = pr_status(info)
+        except subprocess.CalledProcessError as e:
+            view["pr"] = {"error": describe(e)}
     if view["has_tree"]:
+        if (head := view.get("pr", {}).get("head")) and head != run(
+            "git", "rev-parse", "HEAD", cwd=info["tree"], capture=True
+        ):
+            view["unpushed"] = True
         view["changed"] = info["ok"] and changed_since_test(info)
         view["diff"] = run(
             "git", "log", "--reverse", "--stat", "-p", f"{info['base']}..HEAD", cwd=info["tree"], capture=True
         )[:300_000]
-        view["files"] = [] if info.get("pr_url") else editable(info)
+        view["files"] = editable(info)
         view["commits"] = commits(info)
         view["branch"] = f"{login(db())}:{branch_name(info)}"
         view["confirm"] = confirm_word(info)
         if info.get("branch") and not info.get("pr_url") and not in_master(info):
             view["waits_for"] = run("git", "log", "-1", "--format=%s", info["base"], cwd=info["tree"], capture=True)
-        if info["ok"]:
+        if info["ok"] and not info.get("pr_url"):
             view["body"] = compose(info)
     return view
 
@@ -794,6 +861,8 @@ ACTIONS = {
     "/api/save": save_file,
     "/api/reword": reword,
     "/api/rebase": rebase,
+    "/api/push": push,
+    "/api/review": review,
     "/api/submit": submit_from_dashboard,
 }
 
@@ -949,6 +1018,11 @@ PKG_INFO = """p: {
   changelog = p.meta.changelog or null;
   updateScript = p ? updateScript;
   mainProgram = p.meta.mainProgram or null;
+  systems = builtins.filter
+    (s: let all = p.meta.platforms or [ s ]; in
+      (builtins.elem s all || builtins.any (x: !builtins.isString x) all)
+      && !builtins.elem s (p.meta.badPlatforms or [ ]))
+    [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
   tests = builtins.filter
     (n: (builtins.tryEval ((p.tests.${n}.type or null) == "derivation")).value)
     (builtins.attrNames (p.tests or { }));
@@ -1100,7 +1174,7 @@ def check(key, version_cmd=None, smoke=True):
     fix = f"Fix it in {tree}, commit, then run: nixbump.py check {key}"
     if not run("nix", "build", "-L", "--no-link", *in_tree(tree), attr, check=False):
         raise RuntimeError(f"build failed. {fix}")
-    info.update(built=True, main_program=pkg["mainProgram"])
+    info.update(built=True, main_program=pkg["mainProgram"], systems=pkg["systems"])
     save_record(info)
     tests = [f"{attr}.tests.{t}" for t in pkg["tests"]]
     if tests and not run("nix", "build", "-L", "--no-link", *in_tree(tree), *tests, check=False):
@@ -1174,6 +1248,20 @@ def ready_to_submit(attr):
     return info
 
 
+def review_command(info):
+    # on-success=nothing: marking ready, approving and merging stay manual, as the policy requires
+    command = [
+        "gh", "workflow", "run", "review.yml", "-R", f"{login(db())}/nixpkgs-review-gha",
+        "-f", f"pr={pr_number(info)}", "-f", "on-success=nothing",
+    ]
+    # Platforms the package does not support would only wait for a machine and spoil the report.
+    systems = info.get("systems") or package_info(info["tree"], info["attr"])["systems"]
+    for system, off in (("x86_64-linux", "false"), ("aarch64-linux", "false"), ("x86_64-darwin", "no"), ("aarch64-darwin", "no")):
+        if system not in systems:
+            command += ["-f", f"{system}={off}"]
+    return command
+
+
 def open_draft_pr(info, body):
     """Push, open the PR and start the review. Only call this after a person confirmed."""
     # ponytail: always targets master. If CI labels it a mass rebuild, retarget to staging by hand.
@@ -1183,14 +1271,9 @@ def open_draft_pr(info, body):
         "gh", "pr", "create", "--draft", "-R", "NixOS/nixpkgs", "--base", "master",
         "--head", f"{user}:{branch_name(info)}", "--title", info["title"], "--body", body, cwd=tree, capture=True,
     ).splitlines()[-1]
-    # on-success=nothing: marking ready, approving and merging stay manual, as the policy requires
-    review = [
-        "gh", "workflow", "run", "review.yml", "-R", f"{user}/nixpkgs-review-gha",
-        "-f", f"pr={url.rsplit('/', 1)[-1]}", "-f", "on-success=nothing",
-    ]
-    info.update(pr_url=url, review_url=f"https://github.com/{user}/nixpkgs-review-gha/actions", review=shlex.join(review))
+    info.update(pr_url=url, review_url=f"https://github.com/{user}/nixpkgs-review-gha/actions")
     save_record(info)
-    return run(*review, check=False)
+    return run(*review_command(info), check=False)
 
 
 def submit(attr):
@@ -1218,7 +1301,7 @@ def submit(attr):
     if started:
         print(f"Review:   {info['review_url']}")
     else:
-        print(f"Review did not start. Enable the workflow at {info['review_url']}, then run: {info['review']}")
+        print(f"Review did not start. Enable the workflow at {info['review_url']}, then run: {shlex.join(review_command(info))}")
     print("After you read the results, mark the PR ready on GitHub.")
 
 

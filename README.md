@@ -28,6 +28,8 @@ The estimate is the package's position in r-ryantm's real queue divided by its p
 
 `submit` shows you the diff and the PR text and asks you to confirm. Then it pushes to your fork, opens a draft PR, and starts [nixpkgs-review-gha](https://github.com/Defelo/nixpkgs-review-gha) in your fork with `on-success=nothing`. Marking the PR ready is up to you.
 
+After submitting, the dashboard still lets you edit, test and push to the PR, and run the review again. It shows whether the last review report was good and about the current commits. It never overwrites commits that someone else pushed to the PR.
+
 Both ways need a person to confirm, because the [nixpkgs automation policy](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#automationai-policy) does not allow automated contributions without manual review. PRs always target `master`; retarget mass rebuilds to `staging` yourself.
 
 ## Your own branches

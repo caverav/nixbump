@@ -111,6 +111,8 @@
     <ul id="uChecks"></ul>
     <div class="actions">
       <button id="uRun" class="primary"></button>
+      <button id="uPush" class="primary">Push to the PR</button>
+      <button id="uReview">Run review again</button>
       <button id="uRebase">Rebase onto master</button>
       <button id="uCancel">Cancel</button>
       <button id="uDiscard">Discard</button>
@@ -279,7 +281,7 @@ function openUpdate(attr) {
   $("uTitle").textContent = attr.replace("branch+", "");
   $("uStatus").textContent = "Loading...";
   fail();
-  for (const e of $("update").querySelectorAll("section:not(:first-of-type), #uRun, #uRebase, #uCancel, #uDiscard, #uOptions")) e.hidden = true;
+  for (const e of $("update").querySelectorAll("section:not(:first-of-type), #uRun, #uPush, #uReview, #uRebase, #uCancel, #uDiscard, #uOptions")) e.hidden = true;
   $("uChecks").replaceChildren();
   remember({update: attr});
   if (!$("update").open) $("update").showModal();
@@ -299,16 +301,20 @@ async function refreshUpdate() {
 }
 
 function renderUpdate(u) {
-  const rec = u.record, running = u.job && u.job.code === null, failed = !running && !rec?.ok && !rec?.edited && u.log;
+  const pr = u.pr, rec = u.record, running = u.job && u.job.code === null, failed = !running && !rec?.ok && !rec?.edited && u.log;
   const wasRunning = shown?.job && shown.job.code === null;
   const newResult = !shown || shown.record?.head !== rec?.head || (wasRunning && !running);
   shown = u;
   $("uTitle").textContent = rec ? rec.title : u.attr;
   $("uStatus").textContent =
     running ? `${u.job.cancelled ? "Stopping" : u.job.cmd === "check" ? "Testing" : "Preparing"}, started ${relative(u.job.started)}`
-    : rec?.pr_url ? "Submitted as a draft PR"
+    : pr?.state === "MERGED" ? "The PR is merged."
+    : pr?.state === "CLOSED" ? "The PR is closed."
+    : rec?.pr_url && !u.has_tree ? "Submitted. The local copy is gone, so changes have to be made elsewhere."
     : u.changed ? "The worktree changed after the last test. Commit your changes there, then test again."
-    : rec?.edited ? "Not tested since the last change. Test it before you submit."
+    : rec?.edited ? `Not tested since the last change. Test it before you ${rec.pr_url ? "push" : "submit"}.`
+    : rec?.ok && u.unpushed ? "Checks passed. Your latest changes are not on the PR yet."
+    : rec?.ok && rec.pr_url ? `Submitted${pr?.draft ? " as a draft" : ""}. The PR has your latest changes.`
     : rec?.ok && u.waits_for ? `Checks passed, but this builds on “${u.waits_for}”, which is not in master yet. Get that merged first, then press Rebase onto master.`
     : rec?.ok ? "Checks passed. Review it below, then submit."
     : rec && u.job?.cancelled ? "Cancelled before the checks finished."
@@ -320,16 +326,23 @@ function renderUpdate(u) {
 
   $("uChecks").replaceChildren(...(rec && !running ? [
     rec.pr_url ? el("li", {}, link(rec.pr_url, rec.pr_url.replace("https://github.com/", "")), " ", link(rec.review_url, "Review runs")) : null,
+    pr?.error ? el("li", {}, `Could not read the PR from GitHub: ${pr.error}`) : null,
+    pr?.running ? el("li", {}, "A review is ", link(pr.running, "running now")) : null,
+    pr?.report ? el("li", {}, pr.report.ok ? "✓ " : "✗ ", link(pr.report.url, "Last review report"),
+      `: ${pr.report.ok ? "all good" : "has failed or missing platforms"}${pr.report.current ? "" : ", but it is about older commits"}`) : null,
     rec.edited ? null : el("li", {}, rec.built ? "✓ Package builds" : "✗ Package does not build"),
     rec.tests?.length ? el("li", {}, `✓ passthru.tests build: ${rec.tests.join(", ")}`) : rec.ok ? el("li", {}, "– Package has no passthru.tests") : null,
     rec.smoke ? el("li", {}, `✓ ${rec.smoke} prints ${rec.new}`) : rec.ok ? el("li", {}, "– Version check did not run") : null,
     rec.ok ? null : el("li", {}, "Edit it below, or on the server in ", el("code", {}, rec.tree), " (commit your changes there). Then test again."),
   ].filter(Boolean) : []));
 
-  const act = canAct && !running && !rec?.pr_url;
+  const act = canAct && !running && !["MERGED", "CLOSED"].includes(pr?.state) && (u.has_tree || !rec?.pr_url);
+  $("uPush").hidden = !act || !u.unpushed || !rec.ok || u.changed;
+  $("uReview").hidden = !act || pr?.state !== "OPEN";
+  $("uReview").disabled = !!pr?.running;
   $("uRun").hidden = !act || (!rec && u.has_tree);
   $("uRun").textContent = rec ? "Test again" : "Prepare update";
-  $("uRun").className = rec?.ok && !u.changed ? "" : "primary";
+  $("uRun").className = rec?.ok && !u.changed && !rec.edited ? "" : "primary";
   $("uRun").disabled = !!u.busy;
   $("uOptions").hidden = $("uRun").hidden;
   $("uCancel").hidden = !running || !canAct;
@@ -469,10 +482,14 @@ $("uSave").onclick = e => save(e.target);
 $("uSaveTest").onclick = async e => { if (rewording()) return needsSave(); if (!unsaved() || await save(e.target)) $("uRun").click(); };
 $("uRun").onclick = e => needsSave() || act(e.target, shown.record ? "/api/check" : "/api/prepare",
   {version_cmd: $("uVersionCmd").value, no_smoke: $("uNoSmoke").checked});
-$("uRebase").onclick = e => needsSave() || act(e.target, "/api/rebase", {}, out => setTimeout(() => { $("uStatus").textContent = out.note; }, 1500));
+let note = "";
+const withNote = (button, path, data) => act(button, path, data, out => { note = out.note; }).then(() => { if (note) $("uStatus").textContent = note; note = ""; });
+$("uRebase").onclick = e => needsSave() || withNote(e.target, "/api/rebase");
+$("uPush").onclick = e => needsSave() || confirm("Replace the commits on the public PR with the ones shown here?") && withNote(e.target, "/api/push", {head: shown.record.head});
+$("uReview").onclick = e => (!shown.unpushed || confirm("Your latest changes are not on the PR. Review what is there now?")) && withNote(e.target, "/api/review");
 $("uCancel").onclick = e => act(e.target, "/api/cancel");
 $("uDiscard").onclick = e => {
-  if (shown.record && !shown.record.branch && !shown.record.pr_url && !confirm("Delete this worktree, with any changes you made in it?")) return;
+  if (shown.record && !shown.record.branch && (!shown.record.pr_url || shown.unpushed) && !confirm("Delete this worktree, with any changes you made in it?")) return;
   editing = null;
   act(e.target, "/api/discard");
 };

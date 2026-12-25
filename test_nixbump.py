@@ -323,6 +323,55 @@ with tempfile.TemporaryDirectory() as tmp:
         except RuntimeError:
             assert not sent
     assert n.submit_from_dashboard(key, good) == {"review_started": True} and sent == [("t", "why")]
+    # After submitting: push only tested commits, to an open PR, over commits that came from here.
+    n.save_record({**n.load_record(key), "ok": True, "pr_url": "https://github.com/NixOS/nixpkgs/pull/7", "systems": ["x86_64-linux", "aarch64-darwin"]})
+    on_pr = {"state": "OPEN", "isDraft": True, "headRefOid": update, "comments": [
+        {"author": {"login": "me"}, "url": "u1", "body": f"## :x: `nixpkgs-review` result\n\nx\nCommit: [`{update}`](l)\n"},
+        {"author": {"login": "someone"}, "url": "u2", "body": f"## :white_check_mark: `nixpkgs-review` result\nCommit: [`{update}`](l)"},
+        {"author": None, "url": "u3", "body": "hi"}]}
+    runs, ran = [{"displayTitle": "review #77", "status": "queued", "url": "other"}], []
+
+    def fake(*cmd, **kw):
+        if cmd[:3] == ("gh", "pr", "view"):
+            return json.dumps(on_pr)
+        if cmd[:3] == ("gh", "run", "list"):
+            return json.dumps(runs)
+        if cmd[0] == "gh" or cmd[:2] == ("git", "push"):
+            return ran.append(cmd) or ""
+        return True if cmd[:2] == ("git", "fetch") else real_run(*cmd, **kw)
+
+    n.run = fake
+    with n.db() as conn:
+        n.set_meta(conn, "login", "me")
+    view = n.update_view(key)
+    assert view["unpushed"] and view["pr"]["report"] == {"ok": False, "current": True, "url": "u1"} and "body" not in view
+    assert view["pr"]["running"] is None and view["files"]
+    for pr_change, record_change, data in [
+        ({"state": "MERGED"}, {}, {}), ({"headRefOid": "1" * 40}, {}, {}), ({"headRefOid": good["head"]}, {}, {}),
+        ({}, {"ok": False}, {}), ({}, {}, {"head": "stale"}), ({}, {"pr_url": None}, {}),
+    ]:
+        before_pr, before_record = dict(on_pr), n.load_record(key)
+        on_pr.update(pr_change)
+        n.save_record({**before_record, **record_change})
+        try:
+            n.push(key, {"head": good["head"], **data})
+            raise SystemExit(f"must not push: {pr_change} {record_change} {data}")
+        except RuntimeError:
+            assert ran == []
+        on_pr.update(before_pr)
+        n.save_record(before_record)
+    n.push(key, {"head": good["head"]})
+    assert ran.pop() == ("git", "push", f"--force-with-lease=refs/heads/fix/hello:{update}", "origin", "HEAD:refs/heads/fix/hello")
+    n.review(key, {})
+    assert ran.pop()[-8:] == ("-f", "pr=7", "-f", "on-success=nothing", "-f", "aarch64-linux=false", "-f", "x86_64-darwin=no")
+    runs.append({"displayTitle": "review #7 (--tests)", "status": "in_progress", "url": "r"})
+    try:
+        n.review(key, {})
+        raise SystemExit("must not start a second review")
+    except RuntimeError as e:
+        assert "running already: r" in str(e) and ran == []
+    n.run = lambda *cmd, **kw: True if cmd[:2] == ("git", "fetch") else real_run(*cmd, **kw)
+
     # A conflict changes nothing.
     n.save_record({**own, "base": update})
     (tree / "pkgs/hello/default.nix").write_text("other\n")
