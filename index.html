@@ -68,6 +68,9 @@
   dialog ul { margin: 0 0 12px; padding: 0; list-style: none; }
   #uStatus { font-weight: 600; }
   #uError { color: var(--red); overflow-wrap: anywhere; flex-basis: 100%; margin: 0; max-width: none; }
+  select { font: 13px var(--mono); padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); color: inherit; max-width: 100%; }
+  #uError { font: 13px/1.45 var(--mono); white-space: pre-wrap; max-height: 30dvh; overflow: auto; }
   #uDiff { max-height: 70dvh; }
   #uLinks a { margin-right: 14px; }
   #uSubmit p { flex-basis: 100%; max-width: none; }
@@ -117,6 +120,16 @@
     </details>
   </section>
   <section id="uLogBox"><details id="uLogDetails"><summary>Log</summary><pre id="uLog"></pre></details></section>
+  <section id="uEditBox"><details id="uEdit"><summary>Edit</summary>
+    <div class="actions" style="margin: 10px 0 8px">
+      <select id="uFile" aria-label="File"></select>
+      <button id="uSave">Save</button>
+      <button id="uSaveTest" class="primary">Save and test</button>
+      <span id="uSaved" role="status"></span>
+    </div>
+    <textarea id="uText" aria-label="File content" rows="24" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+    <p>Saving formats the file and adds it to the update's commit. If an LLM helped, choose “commit message” and add a line <code>Assisted-by: TOOL (MODEL VERSION)</code>.</p>
+  </details></section>
   <section id="uTryBox">
     <h3>Try it</h3>
     <p>Runs a command with the new package in the Nix sandbox: no network, no access to your files, 60 seconds at most.</p>
@@ -131,7 +144,7 @@
     <label class="stack">Summary in your own words (optional, no LLM text)<textarea id="uSummary" rows="2"></textarea></label>
     <pre id="uBody"></pre>
     <form id="uSubmit" style="margin-top: 14px">
-      <p>This pushes to your fork and opens a public draft PR as you. By confirming you say that you read the changes and the changelog, and can answer for them. If an LLM helped with a fix, the commit needs an <code>Assisted-by:</code> line first.</p>
+      <p>This pushes to your fork and opens a public draft PR as you. By confirming you say that you read the changes and the changelog, and can answer for them. If an LLM helped with a fix, the commit message needs an <code>Assisted-by:</code> line first.</p>
       <label>Type <b id="uVersion" class="mono"></b> to confirm <input id="uConfirm" autocomplete="off" size="14"></label>
       <button class="primary">Open draft PR</button>
     </form>
@@ -239,7 +252,7 @@ function set(changes) {
 
 // ---- update dialog
 
-let shown = null, canAct = true, who = "", poll = 0, turnBody = 0;
+let shown = null, editing = null, canAct = true, who = "", poll = 0, turnBody = 0;
 
 async function api(path, data) {
   let res;
@@ -252,7 +265,8 @@ async function api(path, data) {
 }
 
 function openUpdate(attr) {
-  shown = null;
+  shown = editing = null;
+  $("uSaved").textContent = "";
   for (const id of ["uSummary", "uConfirm", "uVersionCmd", "uCommand"]) $(id).value = "";
   for (const id of ["uRan", "uNoSmoke"]) $(id).checked = false;
   $("uOutput").hidden = true;
@@ -279,7 +293,7 @@ async function refreshUpdate() {
 }
 
 function renderUpdate(u) {
-  const rec = u.record, running = u.job && u.job.code === null, failed = !running && !rec?.ok && u.log;
+  const rec = u.record, running = u.job && u.job.code === null, failed = !running && !rec?.ok && !rec?.edited && u.log;
   const wasRunning = shown?.job && shown.job.code === null;
   const newResult = !shown || shown.record?.head !== rec?.head || (wasRunning && !running);
   shown = u;
@@ -288,6 +302,7 @@ function renderUpdate(u) {
     running ? `${u.job.cancelled ? "Stopping" : u.job.cmd === "check" ? "Testing" : "Preparing"}, started ${relative(u.job.started)}`
     : rec?.pr_url ? "Submitted as a draft PR"
     : u.changed ? "The worktree changed after the last test. Commit your changes there, then test again."
+    : rec?.edited ? "Edited. Test it again before you submit."
     : rec?.ok ? "Checks passed. Review it below, then submit."
     : rec && u.job?.cancelled ? "Cancelled before the checks finished."
     : rec ? "Checks failed. The end of the log says why."
@@ -298,10 +313,10 @@ function renderUpdate(u) {
 
   $("uChecks").replaceChildren(...(rec && !running ? [
     rec.pr_url ? el("li", {}, link(rec.pr_url, rec.pr_url.replace("https://github.com/", "")), " ", link(rec.review_url, "Review runs")) : null,
-    el("li", {}, rec.built ? "✓ Package builds" : "✗ Package does not build"),
+    rec.edited ? null : el("li", {}, rec.built ? "✓ Package builds" : "✗ Package does not build"),
     rec.tests?.length ? el("li", {}, `✓ passthru.tests build: ${rec.tests.join(", ")}`) : rec.ok ? el("li", {}, "– Package has no passthru.tests") : null,
     rec.smoke ? el("li", {}, `✓ ${rec.smoke} prints ${rec.new}`) : rec.ok ? el("li", {}, "– Version check did not run") : null,
-    rec.ok ? null : el("li", {}, "To fix it, edit ", el("code", {}, rec.tree), " on the server, commit, then test again."),
+    rec.ok ? null : el("li", {}, "Edit it below, or on the server in ", el("code", {}, rec.tree), " (commit your changes there). Then test again."),
   ].filter(Boolean) : []));
 
   const act = canAct && !running && !rec?.pr_url;
@@ -323,6 +338,14 @@ function renderUpdate(u) {
   if (log.textContent !== u.log) log.textContent = u.log;
   if (atEnd || newResult) log.scrollTop = log.scrollHeight;
 
+  $("uEditBox").hidden = !(act && u.files?.length);
+  if (!$("uEditBox").hidden) {
+    if (newResult) $("uEdit").open = !rec.ok;
+    if ($("uFile").textContent !== u.files.join("")) $("uFile").replaceChildren(...u.files.map(f => el("option", {}, f)));
+    if (editing) $("uFile").value = editing.file;
+    if (newResult && !unsaved()) openFile(editing?.file || u.files[0]);
+  }
+
   $("uTryBox").hidden = !(rec?.built && u.has_tree && canAct && !running);
   if (rec?.main_program && !$("uCommand").value) $("uCommand").value = `${rec.main_program} --help`;
 
@@ -340,6 +363,38 @@ function renderUpdate(u) {
     previewBody();
   }
   if (running) poll = setTimeout(refreshUpdate, 2000);
+}
+
+const unsaved = () => editing && $("uText").value !== editing.text;
+const mayDrop = () => !unsaved() || confirm("Drop your unsaved edit?");
+
+function showFile(f) {
+  editing = f;
+  $("uFile").value = f.file;
+  $("uText").value = f.text;
+}
+
+async function openFile(file) {
+  const attr = view.update;
+  try {
+    const f = await api("/api/file?" + new URLSearchParams({attr, file}));
+    if (view.update === attr) showFile(f);
+  } catch (e) { fail(e); }
+}
+
+async function save(button) {
+  $("uSaved").textContent = "Saving...";
+  let ok = false;
+  await act(button, "/api/save", {...editing, text: $("uText").value}, f => { ok = true; showFile(f); });
+  $("uSaved").textContent = ok ? "Saved" : "Not saved";
+  const at = !ok && $("uError").textContent.match(/\.nix:(\d+):/);
+  if (at) {  // select the line with the syntax error
+    const lines = $("uText").value.split("\n"), start = lines.slice(0, at[1] - 1).join("\n").length + (at[1] > 1);
+    $("uText").focus();
+    $("uText").setSelectionRange(start, start + (lines[at[1] - 1] || "").length);
+    $("uText").scrollTop = $("uText").scrollHeight * (at[1] - 5) / lines.length;
+  }
+  return ok;
 }
 
 async function previewBody() {
@@ -360,11 +415,19 @@ async function act(button, path, data, done) {
   if (path !== "/api/try") await refreshUpdate();
 }
 
-$("uRun").onclick = e => act(e.target, shown.record ? "/api/check" : "/api/prepare",
+const needsSave = () => { if (unsaved()) fail(new Error("You have an unsaved edit. Save it first.")); return unsaved(); };
+
+$("uFile").onchange = e => { if (mayDrop()) { $("uSaved").textContent = ""; openFile(e.target.value); } else e.target.value = editing.file; };
+$("uText").oninput = () => { $("uSaved").textContent = unsaved() ? "Not saved" : ""; };
+$("uText").onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); save($("uSave")); } };
+$("uSave").onclick = e => save(e.target);
+$("uSaveTest").onclick = async e => { if (!unsaved() || await save(e.target)) $("uRun").click(); };
+$("uRun").onclick = e => needsSave() || act(e.target, shown.record ? "/api/check" : "/api/prepare",
   {version_cmd: $("uVersionCmd").value, no_smoke: $("uNoSmoke").checked});
 $("uCancel").onclick = e => act(e.target, "/api/cancel");
 $("uDiscard").onclick = e => {
   if (shown.record && !shown.record.pr_url && !confirm("Delete this worktree, with any changes you made in it?")) return;
+  editing = null;
   act(e.target, "/api/discard");
 };
 $("uTry").onsubmit = e => {
@@ -376,14 +439,17 @@ $("uTry").onsubmit = e => {
 };
 $("uSubmit").onsubmit = e => {
   e.preventDefault();
+  if (needsSave()) return;
   act(e.submitter, "/api/submit", {head: shown.record.head, confirm: $("uConfirm").value, summary: $("uSummary").value, ran: $("uRan").checked},
     out => { if (!out.review_started) setTimeout(() => fail(new Error("The PR is open, but the review did not start. Start it from the Review runs page.")), 1500); });
 };
 let typingBody;
 $("uSummary").oninput = () => { clearTimeout(typingBody); typingBody = setTimeout(previewBody, 300); };
 $("uRan").onchange = previewBody;
-$("uClose").onclick = () => $("update").close();
-$("update").onclose = () => { clearTimeout(poll); remember({update: ""}); load(); };
+$("uClose").onclick = () => { if (mayDrop()) $("update").close(); };
+$("update").oncancel = e => { if (!mayDrop()) e.preventDefault(); };
+onbeforeunload = e => { if ($("update").open && unsaved()) e.preventDefault(); };
+$("update").onclose = () => { clearTimeout(poll); editing = null; remember({update: ""}); load(); };
 
 async function load() {
   const turn = ++latest;

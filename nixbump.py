@@ -524,10 +524,10 @@ def discard(attr, _):
 # Also inside the Nix sandbox, see SMOKE. Nix can be set to fall back to no sandbox, hence the guard.
 TRY = """{ tree, attr, command }:
 let
-  pkgs = import (/. + tree) { };
+  pkgs = import (/. + tree) { config.allowUnfree = true; };
   package = pkgs.lib.getAttrFromPath (pkgs.lib.splitString "." attr) pkgs;
 in
-pkgs.runCommand "nixbump-try" { nativeBuildInputs = [ package ]; inherit command; } ''
+pkgs.runCommand "nixbump-try" { nativeBuildInputs = [ package pkgs.cacert ]; inherit command; } ''
   if [ -e /home ]; then echo "refusing to run outside the Nix sandbox"; exit 1; fi
   export HOME=$TMPDIR
   status=0
@@ -542,10 +542,72 @@ def try_command(attr, data):
     if not info.get("built") or not command:
         raise RuntimeError("build the package first" if command else "enter a command")
     out = run(
-        "nix", "build", "--no-link", "--print-out-paths", "--impure", "--expr", TRY, "--argstr", "tree", info["tree"],
+        "nix", "build", "--no-link", "--print-out-paths", *restricted(info["tree"]), "--impure", "--expr", TRY,
+        "--argstr", "tree", info["tree"],
         "--argstr", "attr", attr, "--argstr", "command", command, capture=True,
     )
     return {"output": tail(out, 20_000)}
+
+
+MESSAGE = "commit message"
+
+
+def editable(info):
+    """The files next to the ones the update changed, because the fix often belongs in another one."""
+    tree = pathlib.Path(info["tree"])
+    changed = run("git", "diff", "--name-only", f"{info['base']}..HEAD", cwd=tree, capture=True).splitlines()
+    beside = [f":(glob){d}/*" for d in {os.path.dirname(name) for name in changed} if d]
+    if not beside:
+        return [MESSAGE]
+    # ponytail: existing files only. To add one, such as a patch, use a terminal.
+    names = [
+        name for name in run("git", "ls-files", "--", *beside, cwd=tree, capture=True).splitlines()
+        if (tree / name).is_file() and not (tree / name).is_symlink() and (tree / name).stat().st_size < 300_000
+    ]
+    row = db().execute("SELECT file FROM row WHERE attr = ?", (info["attr"],)).fetchone()
+    definition = ((row and row[0]) or "").rpartition(":")[0]
+    return sorted(names, key=lambda name: (name != definition, name not in changed, name)) + [MESSAGE]
+
+
+def read_file(info, name):
+    if name not in editable(info):
+        raise RuntimeError("this file cannot be edited here")
+    if name == MESSAGE:
+        text = run("git", "log", "-1", "--format=%B", cwd=info["tree"], capture=True) + "\n"
+    else:
+        text = pathlib.Path(info["tree"], name).read_bytes().decode()
+    return {"file": name, "text": text, "sha": hashlib.sha256(text.encode()).hexdigest()}
+
+
+def save_file(attr, data):
+    """Write one file, format it, and fold it into the update's commit."""
+    with JOB_LOCK:
+        if (busy := running_job()) and busy["attr"] == attr:
+            raise RuntimeError("wait for the running job")
+        info, name, text = load_record(attr), data.get("file"), data.get("text")
+        if info.get("pr_url"):
+            raise RuntimeError("already submitted; push further changes to the PR's branch yourself")
+        before = read_file(info, name)
+        if data.get("sha") != before["sha"]:
+            raise RuntimeError("the file changed on disk since you opened it; copy your edit and open it again")
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError("refusing to save an empty file")
+        tree, text = info["tree"], text.replace("\r\n", "\n").rstrip("\n") + "\n"
+        if name == MESSAGE:
+            run("git", "commit", "--amend", "--only", "--quiet", "-m", text, cwd=tree, capture=True)
+        else:
+            path = pathlib.Path(tree, name)
+            path.write_text(text)
+            try:
+                format_files(tree, [name])  # also catches syntax errors
+            except subprocess.CalledProcessError as e:
+                path.write_text(before["text"])
+                raise RuntimeError(f"Not saved.\n{(e.stderr or '').strip()[-900:]}") from None
+            run("git", "add", "--", name, cwd=tree)
+            run("git", "commit", "--amend", "--no-edit", "--quiet", cwd=tree, capture=True)
+        info.update(ok=False, built=False, edited=True)
+        save_record(info)
+        return read_file(info, name)
 
 
 def submit_from_dashboard(attr, data):
@@ -590,6 +652,7 @@ def update_view(attr):
         view["diff"] = run(
             "git", "log", "--reverse", "--stat", "-p", f"{info['base']}..HEAD", cwd=info["tree"], capture=True
         )[:300_000]
+        view["files"] = [] if info.get("pr_url") else editable(info)
         view["branch"] = f"{login(db())}:{branch_name(info)}"
         if info["ok"]:
             view["body"] = compose(info)
@@ -648,6 +711,7 @@ ACTIONS = {
     "/api/cancel": cancel_job,
     "/api/discard": discard,
     "/api/try": try_command,
+    "/api/save": save_file,
     "/api/submit": submit_from_dashboard,
 }
 
@@ -690,6 +754,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(update_view(attr))
             elif url.path == "/api/preview" and known(attr):
                 self.reply({"body": compose(load_record(attr), params.get("summary", "").strip(), "ran" in params)})
+            elif url.path == "/api/file" and known(attr):
+                self.reply(read_file(load_record(attr), params.get("file")))
             else:
                 self.reply({"error": "Not found"}, 404)
         except Exception as e:
@@ -704,7 +770,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Origin") != f"{'http' if who == 'local' else 'https'}://{host}":
             return self.reply({"error": "Request from another site refused"}, 403)
         length = int(self.headers.get("Content-Length") or 0)
-        if self.headers.get("Content-Type") != "application/json" or not 0 < length <= 65536:
+        if self.headers.get("Content-Type") != "application/json" or not 0 < length <= 1_000_000:
             return self.reply({"error": "Expected a small JSON body"}, 400)
         try:
             data = json.loads(self.rfile.read(length))
@@ -806,14 +872,34 @@ PKG_INFO = """p: {
 # malicious) binary gets no network, no $HOME and no GitHub token.
 SMOKE = """{ tree, attr, command }:
 let
-  pkgs = import (/. + tree) { };
+  pkgs = import (/. + tree) { config.allowUnfree = true; };
   package = pkgs.lib.getAttrFromPath (pkgs.lib.splitString "." attr) pkgs;
+  certs = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"; # some programs do not start without it
 in
-pkgs.testers.testVersion { inherit package command; }"""
+pkgs.testers.testVersion {
+  inherit package;
+  command = "env HOME=$TMPDIR SSL_CERT_FILE=${certs} NIX_SSL_CERT_FILE=${certs} ${command}";
+}"""
+
+
+def restricted(tree):
+    """Like on Hydra, package code cannot read your files or the network while Nix evaluates it."""
+    return ["--option", "restrict-eval", "true", "-I", str(tree)]
+
+
+def in_tree(tree):
+    return [*restricted(tree), "--arg", "config", "{ allowUnfree = true; }", "-f", str(tree)]
 
 
 def package_info(tree, attr):
-    return json.loads(run("nix", "eval", "--json", "-f", tree, attr, "--apply", PKG_INFO, capture=True))
+    return json.loads(run("nix", "eval", "--json", *in_tree(tree), attr, "--apply", PKG_INFO, capture=True))
+
+
+def format_files(tree, names):
+    for name in names:
+        if name.endswith(".nix"):  # clearer syntax errors than the formatter's
+            run("nix-instantiate", "--parse", name, cwd=tree, capture=True)
+    run("nix-shell", "--run", f"treefmt {shlex.join(names)}", cwd=tree, capture=True)
 
 
 def open_prs(attr):
@@ -870,7 +956,7 @@ def bump(attr, tree):
 
     run("git", "add", "--all", cwd=tree)
     files = run("git", "diff", "--cached", "--name-only", "--diff-filter=d", cwd=tree, capture=True).splitlines()
-    run("nix-shell", "--run", f"treefmt {shlex.join(files)}", cwd=tree)
+    format_files(tree, files)
     changelog = new["changelog"]
     if isinstance(changelog, list):
         changelog = changelog[0] if changelog else None
@@ -887,26 +973,26 @@ def check(attr, version_cmd=None, smoke=True):
     """Build and test exactly what is committed in the worktree, and record the result."""
     info = load_record(attr)
     tree = info["tree"]
-    info.update(ok=False, built=False, tests=[], smoke=None)
+    info.update(ok=False, built=False, edited=False, tests=[], smoke=None)
     save_record(info)
     if run("git", "status", "--porcelain", cwd=tree, capture=True):
         raise RuntimeError(f"uncommitted changes in {tree}; commit them first")
     head = run("git", "rev-parse", "HEAD", cwd=tree, capture=True)
     pkg = package_info(tree, attr)
     fix = f"Fix it in {tree}, commit, then run: nixbump.py check {attr}"
-    if not run("nix", "build", "-L", "--no-link", "-f", tree, attr, check=False):
+    if not run("nix", "build", "-L", "--no-link", *in_tree(tree), attr, check=False):
         raise RuntimeError(f"build failed. {fix}")
     info.update(built=True, main_program=pkg["mainProgram"])
     save_record(info)
     tests = [f"{attr}.tests.{t}" for t in pkg["tests"]]
-    if tests and not run("nix", "build", "-L", "--no-link", "-f", tree, *tests, check=False):
+    if tests and not run("nix", "build", "-L", "--no-link", *in_tree(tree), *tests, check=False):
         raise RuntimeError(f"passthru.tests failed. {fix}")
     if not version_cmd and pkg["mainProgram"]:
         version_cmd = f"{pkg['mainProgram']} --version"
     if smoke and version_cmd:
         if not run(
-            "nix", "build", "-L", "--no-link", "--impure", "--expr", SMOKE, "--argstr", "tree", tree,
-            "--argstr", "attr", attr, "--argstr", "command", f"env HOME=$TMPDIR {version_cmd}", check=False,
+            "nix", "build", "-L", "--no-link", *restricted(tree), "--impure", "--expr", SMOKE, "--argstr", "tree", tree,
+            "--argstr", "attr", attr, "--argstr", "command", version_cmd, check=False,
         ):
             raise RuntimeError(
                 f"smoke test `{version_cmd}` failed or did not print {pkg['version']}. "
@@ -1051,6 +1137,7 @@ def main():
         p.add_argument("--no-smoke", action="store_true", help="skip the version check; the PR will not claim it")
     sub.add_parser("submit").add_argument("attr")
     args = parser.parse_args()
+    os.environ.setdefault("NIXPKGS_ALLOW_UNFREE", "1")  # you chose the package; for nix-update
     if args.cmd == "serve":
         serve(args.port)
     elif args.cmd == "refresh":

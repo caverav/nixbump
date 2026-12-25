@@ -14,7 +14,7 @@ The estimate is the package's position in r-ryantm's real queue divided by its p
 
 "Newest" comes from the GitHub and Repology data r-ryantm uses, and is sometimes wrong.
 
-**Update** next to a package opens a panel that does the whole job: prepare the update and follow the log, run commands with the new package, read the diff, preview the exact PR text, and submit it after you type the version to confirm. One update runs at a time.
+**Update** next to a package opens a panel that does the whole job: prepare the update and follow the log, run commands with the new package, edit the package when the build breaks, read the diff, preview the exact PR text, and submit it after you type the version to confirm. Edits are formatted and become part of the update's commit. One update runs at a time.
 
 ## Update PRs from the terminal
 
@@ -48,7 +48,7 @@ The dashboard can push to GitHub as you, so it answers only on `localhost` by de
 | --- | --- |
 | `NIXBUMP_ACCESS_TEAM` | your team domain, `you.cloudflareaccess.com` |
 | `NIXBUMP_ACCESS_AUD` | the application's audience (AUD) tag |
-| `NIXBUMP_ACCESS_EMAILS` | who may prepare and submit updates, separated by spaces; others can only look |
+| `NIXBUMP_ACCESS_EMAILS` | who may prepare and submit updates, separated by spaces; others can only look. Treat this as access to the server account |
 
 nixbump checks Cloudflare's signature on every request itself, so a mistake in the Access setup shows an error instead of your dashboard.
 

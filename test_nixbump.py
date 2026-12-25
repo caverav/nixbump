@@ -189,4 +189,60 @@ with tempfile.TemporaryDirectory() as tmp:
             assert sent == []
     n.save_record(record)
     assert n.submit_from_dashboard("hello", {"head": "abc", "confirm": "1.1"}) == {"review_started": True} and sent == ["hello"]
+
+    # The editor: only files beside the change, no overwriting of newer content, one commit.
+    tree = n.CACHE / "tree"
+    git = lambda *a: subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tree, check=True, capture_output=True, text=True).stdout
+    (tree / "pkgs/hello/sub").mkdir(parents=True)
+    (tree / "pkgs/other").mkdir()
+    for name in ("pkgs/hello/common.nix", "pkgs/hello/default.nix", "pkgs/hello/sub/deep.nix", "pkgs/other/x.nix", "shell.nix"):
+        (tree / name).write_text("old\n")
+    (tree / "pkgs/hello/link").symlink_to("/etc/passwd")
+    git("init", "-q")
+    git("config", "user.name", "t")
+    git("config", "user.email", "t@t")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD").strip()
+    (tree / "pkgs/hello/common.nix").write_text("bumped\n")
+    git("commit", "-qam", "hello: 1.0 -> 1.1")
+    info = {**record, "tree": str(tree), "base": base}
+    n.save_record(info)
+    with n.db() as conn:
+        conn.execute("UPDATE row SET file = 'pkgs/hello/default.nix:3'")
+    assert n.editable(info) == ["pkgs/hello/default.nix", "pkgs/hello/common.nix", n.MESSAGE]
+    for name in ("pkgs/other/x.nix", "shell.nix", "pkgs/hello/link", "pkgs/hello/../../shell.nix", ".git/config", "/etc/passwd", None):
+        try:
+            n.save_file("hello", {"file": name, "text": "x", "sha": ""})
+            raise SystemExit(f"must not edit {name}")
+        except RuntimeError as e:
+            assert "cannot be edited" in str(e)
+
+    formatted = []
+    n.format_files = lambda tree, names: formatted.extend(names)
+    opened = n.read_file(info, "pkgs/hello/default.nix")
+    saved = n.save_file("hello", {**opened, "text": "fixed\r\n\n"})
+    assert saved["text"] == "fixed\n" and formatted == ["pkgs/hello/default.nix"]
+    assert not n.load_record("hello")["ok"] and git("status", "--porcelain") == ""
+    assert git("rev-list", "--count", f"{base}..HEAD").strip() == "1"
+    for bad in ({**opened, "text": "stale"}, {**saved, "text": " "}, {**saved, "text": None}):
+        try:
+            n.save_file("hello", bad)
+            raise SystemExit("must refuse a stale or empty save")
+        except RuntimeError:
+            assert (tree / "pkgs/hello/default.nix").read_text() == "fixed\n"
+
+    def refuse(tree, names):
+        raise subprocess.CalledProcessError(1, "treefmt", stderr="unexpected end of file")
+
+    n.format_files = refuse
+    try:
+        n.save_file("hello", {**saved, "text": "{ broken"})
+        raise SystemExit("must refuse what the formatter refuses")
+    except RuntimeError as e:
+        assert "unexpected end" in str(e) and git("status", "--porcelain") == ""
+    message = n.read_file(info, n.MESSAGE)
+    n.save_file("hello", {**message, "text": message["text"] + "\nAssisted-by: x\n"})
+    assert git("log", "-1", "--format=%B").strip() == "hello: 1.0 -> 1.1\n\nAssisted-by: x"
 print("ok")
