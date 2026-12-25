@@ -1065,7 +1065,7 @@ def add(worktree):
     base = run("git", "merge-base", "HEAD", "upstream/master", cwd=tree, capture=True)
     # Commits of an update that is still in nixbump belong to that update, not to this branch.
     # Compare contents, because rewording the update gives it another commit id.
-    log = run("git", "log", "--format=%T %H", f"{base}..HEAD~1", cwd=tree, capture=True)
+    log = run("git", "log", "--reverse", "--format=%T %H", f"{base}..HEAD~1", cwd=tree, capture=True)
     contents = dict(line.split() for line in log.splitlines())
     for path in PREPARED.glob("*.json"):
         if head := json.loads(path.read_text()).get("head"):
