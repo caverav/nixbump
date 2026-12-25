@@ -549,16 +549,13 @@ def try_command(attr, data):
     return {"output": tail(out, 20_000)}
 
 
-MESSAGE = "commit message"
-
-
 def editable(info):
     """The files next to the ones the update changed, because the fix often belongs in another one."""
     tree = pathlib.Path(info["tree"])
     changed = run("git", "diff", "--name-only", f"{info['base']}..HEAD", cwd=tree, capture=True).splitlines()
     beside = [f":(glob){d}/*" for d in {os.path.dirname(name) for name in changed} if d]
     if not beside:
-        return [MESSAGE]
+        return []
     # ponytail: existing files only. To add one, such as a patch, use a terminal.
     names = [
         name for name in run("git", "ls-files", "--", *beside, cwd=tree, capture=True).splitlines()
@@ -566,27 +563,68 @@ def editable(info):
     ]
     row = db().execute("SELECT file FROM row WHERE attr = ?", (info["attr"],)).fetchone()
     definition = ((row and row[0]) or "").rpartition(":")[0]
-    return sorted(names, key=lambda name: (name != definition, name not in changed, name)) + [MESSAGE]
+    return sorted(names, key=lambda name: (name != definition, name not in changed, name))
 
 
 def read_file(info, name):
     if name not in editable(info):
         raise RuntimeError("this file cannot be edited here")
-    if name == MESSAGE:
-        text = run("git", "log", "-1", "--format=%B", cwd=info["tree"], capture=True) + "\n"
-    else:
-        text = pathlib.Path(info["tree"], name).read_bytes().decode()
+    text = pathlib.Path(info["tree"], name).read_bytes().decode()
     return {"file": name, "text": text, "sha": hashlib.sha256(text.encode()).hexdigest()}
 
 
-def save_file(attr, data):
-    """Write one file, format it, and fold it into the update's commit."""
+def load_for_edit(attr):
+    if (busy := running_job()) and busy["attr"] == attr:
+        raise RuntimeError("wait for the running job")
+    info = load_record(attr)
+    if info.get("pr_url"):
+        raise RuntimeError("already submitted; push further changes to the PR's branch yourself")
+    return info
+
+
+def commits(info):
+    ids = run("git", "rev-list", "--reverse", f"{info['base']}..HEAD", cwd=info["tree"], capture=True).split()
+    return [
+        {"id": i, "message": run("git", "log", "-1", "--format=%B", i, cwd=info["tree"], capture=True)} for i in ids
+    ]
+
+
+def reword(attr, data):
+    """Change one commit message. The code stays the same, so passed checks still count."""
     with JOB_LOCK:
-        if (busy := running_job()) and busy["attr"] == attr:
-            raise RuntimeError("wait for the running job")
-        info, name, text = load_record(attr), data.get("file"), data.get("text")
-        if info.get("pr_url"):
-            raise RuntimeError("already submitted; push further changes to the PR's branch yourself")
+        info, message = load_for_edit(attr), data.get("message")
+        tree, existing = info["tree"], commits(info)
+        ids = [c["id"] for c in existing]
+        if data.get("id") not in ids:
+            raise RuntimeError("the commits changed since you opened them; copy your text and open the update again")
+        if not isinstance(message, str) or not message.strip():
+            raise RuntimeError("a commit needs a message")
+        message = message.replace("\r\n", "\n").strip()
+        at = ids.index(data["id"])
+        if message == existing[at]["message"]:
+            return {}
+        # Rebuild this commit and the ones after it, with the same files, authors and dates.
+        parent = None
+        for old in ids[at:]:
+            header, _, text = run("git", "cat-file", "commit", old, cwd=tree, capture=True).partition("\n\n")
+            header = re.sub(r"^gpgsig.*\n(?: .*\n?)*", "", header + "\n", flags=re.M).rstrip("\n")
+            if parent:
+                header = re.sub(r"^parent .*$", f"parent {parent}", header, count=1, flags=re.M)
+            raw = f"{header}\n\n{message if old == data['id'] else text}\n"
+            parent = run("git", "hash-object", "-t", "commit", "-w", "--stdin", cwd=tree, capture=True, stdin=raw)
+        run("git", "reset", "--soft", "--quiet", parent, cwd=tree)
+        if info.get("head") == ids[-1]:
+            info["head"] = parent
+        if info["title"] == existing[at]["message"].splitlines()[0]:
+            info["title"] = message.splitlines()[0]  # nixpkgs wants the PR title to match
+        save_record(info)
+        return {}
+
+
+def save_file(attr, data):
+    """Write one file, format it, and fold it into the update's last commit."""
+    with JOB_LOCK:
+        info, name, text = load_for_edit(attr), data.get("file"), data.get("text")
         before = read_file(info, name)
         if data.get("sha") != before["sha"]:
             raise RuntimeError("the file changed on disk since you opened it; copy your edit and open it again")
@@ -595,20 +633,17 @@ def save_file(attr, data):
         tree, text = info["tree"], text.replace("\r\n", "\n").rstrip("\n") + "\n"
         if text == before["text"]:
             return before  # nothing to save, so the passed checks still count
-        if name == MESSAGE:
-            run("git", "commit", "--amend", "--only", "--quiet", "-m", text, cwd=tree, capture=True)
-        else:
-            path = pathlib.Path(tree, name)
-            path.write_text(text)
-            try:
-                format_files(tree, [name])  # also catches syntax errors
-            except subprocess.CalledProcessError as e:
-                path.write_text(before["text"])
-                raise RuntimeError(f"Not saved.\n{(e.stderr or '').strip()[-900:]}") from None
-            if path.read_bytes().decode() == before["text"]:
-                return before  # the formatter undid the edit
-            run("git", "add", "--", name, cwd=tree)
-            run("git", "commit", "--amend", "--no-edit", "--quiet", cwd=tree, capture=True)
+        path = pathlib.Path(tree, name)
+        path.write_text(text)
+        try:
+            format_files(tree, [name])  # also catches syntax errors
+        except subprocess.CalledProcessError as e:
+            path.write_text(before["text"])
+            raise RuntimeError(f"Not saved.\n{(e.stderr or '').strip()[-900:]}") from None
+        if path.read_bytes().decode() == before["text"]:
+            return before  # the formatter undid the edit
+        run("git", "add", "--", name, cwd=tree)
+        run("git", "commit", "--amend", "--no-edit", "--quiet", cwd=tree, capture=True)
         info.update(ok=False, built=False, edited=True)
         save_record(info)
         return read_file(info, name)
@@ -623,7 +658,10 @@ def submit_from_dashboard(attr, data):
             raise RuntimeError("the update changed since you opened it; review it again")
         if str(data.get("confirm")).strip() != info["new"]:
             raise RuntimeError(f"type {info['new']} to confirm; nothing was sent")
-        body = compose(info, str(data.get("summary") or "").strip(), data.get("ran") is True)
+        title, body = str(data.get("title") or "").strip(), str(data.get("body") or "").strip()
+        if not title or "\n" in title or not body:
+            raise RuntimeError("the pull request needs a one-line title and a description")
+        info["title"] = title
         return {"review_started": open_draft_pr(info, body)}
 
 
@@ -657,6 +695,7 @@ def update_view(attr):
             "git", "log", "--reverse", "--stat", "-p", f"{info['base']}..HEAD", cwd=info["tree"], capture=True
         )[:300_000]
         view["files"] = [] if info.get("pr_url") else editable(info)
+        view["commits"] = commits(info)
         view["branch"] = f"{login(db())}:{branch_name(info)}"
         if info["ok"]:
             view["body"] = compose(info)
@@ -716,6 +755,7 @@ ACTIONS = {
     "/api/discard": discard,
     "/api/try": try_command,
     "/api/save": save_file,
+    "/api/reword": reword,
     "/api/submit": submit_from_dashboard,
 }
 
@@ -824,11 +864,11 @@ def serve(port):
 # ------------------------------------------------------------ update workflow
 
 
-def run(*cmd, cwd=None, capture=False, check=True):
+def run(*cmd, cwd=None, capture=False, check=True, stdin=None):
     shown = [c if "\n" not in c else c.splitlines()[0] + " ..." for c in map(str, cmd)]
     print("$", shlex.join(shown), file=sys.stderr, flush=True)
     pipe = subprocess.PIPE if capture else None
-    p = subprocess.run(list(map(str, cmd)), cwd=cwd, stdout=pipe, stderr=pipe, text=True)
+    p = subprocess.run(list(map(str, cmd)), cwd=cwd, stdout=pipe, stderr=pipe, text=True, input=stdin)
     if capture:
         print(p.stderr, end="", file=sys.stderr, flush=True)
     if check:
@@ -1003,8 +1043,9 @@ def check(attr, version_cmd=None, smoke=True):
                 f"{fix} (--version-cmd CMD or --no-smoke if the test itself is wrong)"
             )
         info["smoke"] = version_cmd
+    if pkg["version"] != info["new"]:
+        info["title"] = f"{attr}: {info['old']} -> {pkg['version']}"
     info.update(ok=True, head=head, new=pkg["version"], tests=pkg["tests"])
-    info["title"] = f"{attr}: {info['old']} -> {info['new']}"
     save_record(info)
     print(f"\n{attr} {info['old']} -> {info['new']} is ready. Review and submit: nixbump.py submit {attr}")
 

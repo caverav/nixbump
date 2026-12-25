@@ -128,7 +128,7 @@
       <span id="uSaved" role="status"></span>
     </div>
     <textarea id="uText" aria-label="File content" rows="24" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
-    <p>Saving formats the file and adds it to the update's commit. If an LLM helped, choose “commit message” and add a line <code>Assisted-by: TOOL (MODEL VERSION)</code>.</p>
+    <p>Saving formats the file and adds it to the update's commit. The commit message is further down, under Changes.</p>
   </details></section>
   <section id="uTryBox">
     <h3>Try it</h3>
@@ -136,13 +136,15 @@
     <form id="uTry"><input id="uCommand" aria-label="Command" autocomplete="off" spellcheck="false"><button>Run</button></form>
     <pre id="uOutput" hidden></pre>
   </section>
-  <section id="uDiffBox"><h3>Changes</h3><p id="uLinks"></p><pre id="uDiff"></pre></section>
+  <section id="uDiffBox"><h3>Changes</h3><p id="uLinks"></p><div id="uCommits"></div><pre id="uDiff"></pre></section>
   <section id="uPr">
     <h3>Pull request preview</h3>
     <p id="uTarget"></p>
     <label class="stack"><input type="checkbox" id="uRan"> I ran it and checked that its programs basically work</label>
     <label class="stack">Summary in your own words (optional, no LLM text)<textarea id="uSummary" rows="2"></textarea></label>
-    <pre id="uBody"></pre>
+    <label class="stack">Title<input id="uPrTitle" autocomplete="off" style="display: block; width: 100%; margin-top: 4px"></label>
+    <label class="stack">Description<textarea id="uBody" rows="20"></textarea></label>
+    <p id="uBodyEdited" hidden>You changed the description, so the two fields above no longer update it. <button id="uBodyReset">Start over from the generated text</button></p>
     <form id="uSubmit" style="margin-top: 14px">
       <p>This pushes to your fork and opens a public draft PR as you. By confirming you say that you read the changes and the changelog, and can answer for them. If an LLM helped with a fix, the commit message needs an <code>Assisted-by:</code> line first.</p>
       <label>Type <b id="uVersion" class="mono"></b> to confirm <input id="uConfirm" autocomplete="off" size="14"></label>
@@ -252,7 +254,7 @@ function set(changes) {
 
 // ---- update dialog
 
-let shown = null, editing = null, canAct = true, who = "", poll = 0, turnBody = 0;
+let shown = null, editing = null, generated = {}, canAct = true, who = "", poll = 0, turnBody = 0;
 
 async function api(path, data) {
   let res;
@@ -266,8 +268,10 @@ async function api(path, data) {
 
 function openUpdate(attr) {
   shown = editing = null;
+  generated = {title: "", body: ""};
   $("uSaved").textContent = "";
-  for (const id of ["uSummary", "uConfirm", "uVersionCmd", "uCommand"]) $(id).value = "";
+  $("uCommits").replaceChildren();
+  for (const id of ["uSummary", "uConfirm", "uVersionCmd", "uCommand", "uPrTitle", "uBody"]) $(id).value = "";
   for (const id of ["uRan", "uNoSmoke"]) $(id).checked = false;
   $("uOutput").hidden = true;
   $("uTitle").textContent = attr;
@@ -351,13 +355,17 @@ function renderUpdate(u) {
 
   $("uDiffBox").hidden = !u.diff;
   if (u.diff) {
+    renderCommits(u.commits, act);
     $("uLinks").replaceChildren(...[link(rec.changelog, "Changelog"), link(rec.diff_url, "Upstream changes")].filter(Boolean));
     $("uDiff").replaceChildren(...u.diff.split("\n").map(line => el("span", {className:
       /^(\+\+\+|---|diff |index )/.test(line) ? "hunk" : line[0] === "+" ? "add" : line[0] === "-" ? "del" : line.startsWith("@@") ? "hunk" : ""}, line + "\n")));
   }
   $("uPr").hidden = !u.body;
   if (u.body) {
-    $("uTarget").textContent = `Draft, ${u.branch} into NixOS/nixpkgs master. Title: ${rec.title}`;
+    $("uTarget").textContent = `Draft, ${u.branch} into NixOS/nixpkgs master.`;
+    if ($("uPrTitle").value === generated.title) $("uPrTitle").value = rec.title;
+    generated.title = rec.title;
+    for (const id of ["uPrTitle", "uBody", "uSummary"]) $(id).readOnly = !act;
     $("uVersion").textContent = rec.new;
     $("uSubmit").hidden = !act || u.changed;
     previewBody();
@@ -366,7 +374,25 @@ function renderUpdate(u) {
 }
 
 const unsaved = () => editing && $("uText").value !== editing.text;
-const mayDrop = () => !unsaved() || confirm("Drop your unsaved edit?");
+const rewording = () => [...document.querySelectorAll("#uCommits textarea")].some(t => t.value !== t.defaultValue);
+const bodyEdited = () => $("uBody").value !== generated.body;
+const mayDrop = () => !(unsaved() || rewording() || bodyEdited() || $("uPrTitle").value !== generated.title)
+  || confirm("Drop your unsaved edits?");
+
+function renderCommits(commits, act) {
+  const box = $("uCommits"), key = act + commits.map(c => c.id).join();
+  if (box.dataset.key === key && box.children.length || rewording()) return;
+  box.dataset.key = key;
+  box.replaceChildren(...commits.map((c, i) => {
+    const text = el("textarea", {defaultValue: c.message, readOnly: !act, rows: Math.min(c.message.split("\n").length + 1, 16)});
+    const button = el("button", {hidden: true}, "Save message"), undo = el("button", {hidden: true}, "Undo");
+    text.oninput = () => { button.hidden = undo.hidden = text.value === text.defaultValue; };
+    undo.onclick = () => { text.value = text.defaultValue; text.oninput(); };
+    button.onclick = () => window.act(button, "/api/reword", {id: c.id, message: text.value}, () => { text.defaultValue = text.value; box.dataset.key = ""; });
+    return el("div", {}, el("label", {className: "stack"}, commits.length > 1 ? `Commit message ${i + 1} of ${commits.length}` : "Commit message", text),
+      el("div", {className: "actions", style: "margin: -6px 0 14px"}, button, undo));
+  }));
+}
 
 function showFile(f) {
   editing = f;
@@ -383,6 +409,7 @@ async function openFile(file) {
 }
 
 async function save(button) {
+  if (rewording()) { fail(new Error("Save or undo your commit message edit first.")); return false; }
   $("uSaved").textContent = "Saving...";
   let ok = false;
   await act(button, "/api/save", {...editing, text: $("uText").value}, f => { ok = true; showFile(f); });
@@ -402,8 +429,16 @@ async function previewBody() {
   if ($("uRan").checked) params.set("ran", "1");
   try {
     const {body} = await api("/api/preview?" + params);
-    if (turn === turnBody) $("uBody").textContent = body;
+    if (turn !== turnBody) return;
+    if (!bodyEdited()) $("uBody").value = body;
+    generated.body = $("uBody").value === body ? body : generated.body;
+    showBodyState();
   } catch (e) { fail(e); }
+}
+
+function showBodyState() {
+  $("uBodyEdited").hidden = !bodyEdited();
+  $("uSummary").disabled = $("uRan").disabled = bodyEdited();
 }
 
 async function act(button, path, data, done) {
@@ -415,13 +450,19 @@ async function act(button, path, data, done) {
   if (path !== "/api/try") await refreshUpdate();
 }
 
-const needsSave = () => { if (unsaved()) fail(new Error("You have an unsaved edit. Save it first.")); return unsaved(); };
+function needsSave() {
+  const what = unsaved() ? "file" : rewording() ? "commit message" : "";
+  if (what) fail(new Error(`You have an unsaved ${what} edit. Save or undo it first.`));
+  return what;
+}
 
-$("uFile").onchange = e => { if (mayDrop()) { $("uSaved").textContent = ""; openFile(e.target.value); } else e.target.value = editing.file; };
+$("uFile").onchange = e => { if (!unsaved() || confirm("Drop your unsaved edit?")) { $("uSaved").textContent = ""; openFile(e.target.value); } else e.target.value = editing.file; };
 $("uText").oninput = () => { $("uSaved").textContent = unsaved() ? "Not saved" : ""; };
 $("uText").onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); save($("uSave")); } };
+$("uBody").oninput = showBodyState;
+$("uBodyReset").onclick = () => { $("uBody").value = generated.body; previewBody(); };
 $("uSave").onclick = e => save(e.target);
-$("uSaveTest").onclick = async e => { if (!unsaved() || await save(e.target)) $("uRun").click(); };
+$("uSaveTest").onclick = async e => { if (rewording()) return needsSave(); if (!unsaved() || await save(e.target)) $("uRun").click(); };
 $("uRun").onclick = e => needsSave() || act(e.target, shown.record ? "/api/check" : "/api/prepare",
   {version_cmd: $("uVersionCmd").value, no_smoke: $("uNoSmoke").checked});
 $("uCancel").onclick = e => act(e.target, "/api/cancel");
@@ -440,7 +481,7 @@ $("uTry").onsubmit = e => {
 $("uSubmit").onsubmit = e => {
   e.preventDefault();
   if (needsSave()) return;
-  act(e.submitter, "/api/submit", {head: shown.record.head, confirm: $("uConfirm").value, summary: $("uSummary").value, ran: $("uRan").checked},
+  act(e.submitter, "/api/submit", {head: shown.record.head, confirm: $("uConfirm").value, title: $("uPrTitle").value, body: $("uBody").value},
     out => { if (!out.review_started) setTimeout(() => fail(new Error("The PR is open, but the review did not start. Start it from the Review runs page.")), 1500); });
 };
 let typingBody;
@@ -448,7 +489,7 @@ $("uSummary").oninput = () => { clearTimeout(typingBody); typingBody = setTimeou
 $("uRan").onchange = previewBody;
 $("uClose").onclick = () => { if (mayDrop()) $("update").close(); };
 $("update").oncancel = e => { if (!mayDrop()) e.preventDefault(); };
-onbeforeunload = e => { if ($("update").open && unsaved()) e.preventDefault(); };
+onbeforeunload = e => { if ($("update").open && (unsaved() || rewording() || bodyEdited())) e.preventDefault(); };
 $("update").onclose = () => { clearTimeout(poll); editing = null; remember({update: ""}); load(); };
 
 async function load() {

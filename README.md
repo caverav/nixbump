@@ -14,7 +14,7 @@ The estimate is the package's position in r-ryantm's real queue divided by its p
 
 "Newest" comes from the GitHub and Repology data r-ryantm uses, and is sometimes wrong.
 
-**Update** next to a package opens a panel that does the whole job: prepare the update and follow the log, run commands with the new package, edit the package when the build breaks, read the diff, preview the exact PR text, and submit it after you type the version to confirm. Edits are formatted and become part of the update's commit. One update runs at a time.
+**Update** next to a package opens a panel that does the whole job: prepare the update and follow the log, run commands with the new package, edit the package when the build breaks, read the diff, preview the exact PR text, and submit it after you type the version to confirm. Edits are formatted and become part of the update's commit. Commit messages and the PR title and description can be edited too. One update runs at a time.
 
 ## Update PRs from the terminal
 

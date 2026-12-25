@@ -177,18 +177,21 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # Submitting needs passed checks, the reviewed commit, and the typed version.
     sent = []
-    n.changed_since_test, n.open_prs, n.compose = lambda info: False, lambda attr: [], lambda *a: "body"
-    n.open_draft_pr = lambda info, body: sent.append(info["attr"]) or True
+    real_changed = n.changed_since_test
+    n.changed_since_test, n.open_prs = lambda info: False, lambda attr: []
+    n.open_draft_pr = lambda info, body: sent.append((info["title"], body)) or True
     record = {"attr": "hello", "old": "1.0", "new": "1.1", "ok": True, "head": "abc", "tree": tmp}
-    for change, data in [({"ok": False}, {}), ({"pr_url": "u"}, {}), ({}, {"head": "old"}), ({}, {"confirm": "yes"}), ({}, {"confirm": None})]:
+    for change, data in [({"ok": False}, {}), ({"pr_url": "u"}, {}), ({}, {"head": "old"}), ({}, {"confirm": "yes"}), ({}, {"confirm": None}),
+                         ({}, {"title": " "}), ({}, {"title": "a\nb"}), ({}, {"body": ""})]:
         n.save_record({**record, **change})
         try:
-            n.submit_from_dashboard("hello", {"head": "abc", "confirm": "1.1", **data})
+            n.submit_from_dashboard("hello", {"head": "abc", "confirm": "1.1", "title": "t", "body": "b", **data})
             raise SystemExit(f"must refuse {change} {data}")
         except RuntimeError:
             assert sent == []
     n.save_record(record)
-    assert n.submit_from_dashboard("hello", {"head": "abc", "confirm": "1.1"}) == {"review_started": True} and sent == ["hello"]
+    assert n.submit_from_dashboard("hello", {"head": "abc", "confirm": "1.1", "title": " t ", "body": "mine"}) == {"review_started": True}
+    assert sent == [("t", "mine")]
 
     # The editor: only files beside the change, no overwriting of newer content, one commit.
     tree = n.CACHE / "tree"
@@ -211,7 +214,7 @@ with tempfile.TemporaryDirectory() as tmp:
     n.save_record(info)
     with n.db() as conn:
         conn.execute("UPDATE row SET file = 'pkgs/hello/default.nix:3'")
-    assert n.editable(info) == ["pkgs/hello/default.nix", "pkgs/hello/common.nix", n.MESSAGE]
+    assert n.editable(info) == ["pkgs/hello/default.nix", "pkgs/hello/common.nix"]
     for name in ("pkgs/other/x.nix", "shell.nix", "pkgs/hello/link", "pkgs/hello/../../shell.nix", ".git/config", "/etc/passwd", None):
         try:
             n.save_file("hello", {"file": name, "text": "x", "sha": ""})
@@ -239,8 +242,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert n.save_file("hello", {**saved}) == saved
     n.format_files = lambda tree, names: (tree_file := pathlib.Path(tree, names[0])).write_text(tree_file.read_text().rstrip() + "\n")
     assert n.save_file("hello", {**saved, "text": "fixed  "}) == saved
-    message = n.read_file(info, n.MESSAGE)
-    assert n.save_file("hello", message) == message
     assert n.load_record("hello")["ok"] and git("rev-parse", "HEAD") == head
 
     def refuse(tree, names):
@@ -252,7 +253,31 @@ with tempfile.TemporaryDirectory() as tmp:
         raise SystemExit("must refuse what the formatter refuses")
     except RuntimeError as e:
         assert "unexpected end" in str(e) and git("status", "--porcelain") == ""
-    message = n.read_file(info, n.MESSAGE)
-    n.save_file("hello", {**message, "text": message["text"] + "\nAssisted-by: x\n"})
-    assert git("log", "-1", "--format=%B").strip() == "hello: 1.0 -> 1.1\n\nAssisted-by: x"
+
+    # Rewording any commit keeps files, authors, dates, later commits and the passed checks.
+    git("commit", "-q", "--allow-empty", "--author=Other <o@o>", "--date=2020-01-02T03:04:05Z", "-m", "second\n\nbody")
+    git("commit", "-q", "--allow-empty", "-m", "third")
+    n.changed_since_test = real_changed
+    n.save_record({**n.load_record("hello"), "ok": True, "head": git("rev-parse", "HEAD").strip(), "title": "hello: 1.0 -> 1.1"})
+    before, files = n.commits(info), git("rev-parse", "HEAD^{tree}")
+    assert [c["message"] for c in before] == ["hello: 1.0 -> 1.1", "second\n\nbody", "third"]
+    dates = git("log", "--format=%an %ad %cd", f"{base}..HEAD")
+    n.reword("hello", {"id": before[0]["id"], "message": " hello: 1.0 -> 1.1.0\r\n\r\nwhy: é\n"})
+    after = n.commits(info)
+    assert [c["message"] for c in after] == ["hello: 1.0 -> 1.1.0\n\nwhy: é", "second\n\nbody", "third"]
+    assert git("log", "--format=%an %ad %cd", f"{base}..HEAD") == dates and git("rev-parse", "HEAD^{tree}") == files
+    now = n.load_record("hello")
+    assert now["ok"] and not n.changed_since_test(now) and now["title"] == "hello: 1.0 -> 1.1.0"
+    n.reword("hello", {"id": after[2]["id"], "message": "last"})
+    assert n.commits(info)[2]["message"] == "last" and n.load_record("hello")["title"] == "hello: 1.0 -> 1.1.0"
+    head = git("rev-parse", "HEAD")
+    n.reword("hello", {"id": n.commits(info)[1]["id"], "message": "second\n\nbody"})
+    assert git("rev-parse", "HEAD") == head  # nothing changed
+    for bad in ({"id": before[0]["id"], "message": "x"}, {"id": base, "message": "x"}, {"id": head.strip(), "message": " "}, {}):
+        try:
+            n.reword("hello", bad)
+            raise SystemExit(f"must refuse {bad}")
+        except RuntimeError:
+            assert git("rev-parse", "HEAD") == head
+    git("fsck", "--strict")
 print("ok")
