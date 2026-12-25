@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nixbump</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#fbfcfd, #14181d); --panel: light-dark(#fff, #1b2027); --line: light-dark(#dde3ea, #2d3540);
+    --text: light-dark(#1a222c, #dfe5ec); --dim: light-dark(#5a6675, #93a0b0); --accent: light-dark(#2f5fa8, #86b0ee);
+    --red: light-dark(#b3261e, #f2938c); --amber: light-dark(#8a5a00, #e6b758); --green: light-dark(#1d6f42, #7fcf9f);
+    --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  header { padding: 16px 24px 12px; display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+  h1 { font: 600 17px var(--mono); margin: 0; }
+  #updated { color: var(--dim); margin-left: auto; }
+  input[type=search] { font: inherit; padding: 7px 10px; width: min(340px, 100%); border: 1px solid var(--line);
+    border-radius: 6px; background: var(--panel); color: inherit; }
+  label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  nav { padding: 0 24px 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+  button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 10px; cursor: pointer; }
+  button:hover { border-color: var(--dim); }
+  button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+  button span { opacity: .75; font-variant-numeric: tabular-nums; margin-left: 4px; }
+  button:disabled { opacity: .4; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  main { overflow-x: auto; border-top: 1px solid var(--line); }
+  table { border-collapse: collapse; width: 100%; min-width: 960px; background: var(--panel); }
+  th { text-align: left; font-weight: 500; color: var(--dim); }
+  th button { border: 0; padding: 0; color: inherit; }
+  th, td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th:first-child, td:first-child { padding-left: 24px; }
+  tbody tr.row { cursor: pointer; }
+  tbody tr.row:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .mono, code, pre { font-family: var(--mono); font-size: 13px; }
+  .attr { font-weight: 600; background: none; border: 0; padding: 0; text-align: left; }
+  .sub { color: var(--dim); font-size: 12.5px; max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .new { color: var(--accent); font-weight: 600; }
+  .failed, .missed { color: var(--red); } .waiting, .running { color: var(--amber); } .pr, .closed { color: var(--green); }
+  .skipped, .current, .untracked { color: var(--dim); }
+  .state { font-weight: 600; }
+  .when { white-space: nowrap; }
+  .when::first-letter { text-transform: uppercase; }
+  a { color: var(--accent); }
+  .detail td { background: var(--bg); padding: 14px 24px 18px; }
+  .detail p { margin: 0 0 8px; max-width: 90ch; }
+  .detail a { margin-right: 14px; }
+  .detail code { user-select: all; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; }
+  pre { margin: 8px 0 0; padding: 12px; max-height: 320px; overflow: auto; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  footer { padding: 12px 24px 28px; display: flex; gap: 10px; align-items: center; color: var(--dim); }
+</style>
+
+<header>
+  <h1>nixbump</h1>
+  <input type="search" id="q" placeholder="Search name or description" aria-label="Search packages">
+  <label><input type="checkbox" id="mine"> <span id="mineLabel">Packages I maintain</span></label>
+  <label><input type="checkbox" id="outdated"> Newer version known</label>
+  <span id="updated" role="status"></span>
+</header>
+<nav id="states" aria-label="r-ryantm status"></nav>
+<main>
+  <table>
+    <thead><tr id="head"></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</main>
+<footer>
+  <button id="prev">Previous</button><button id="next">Next</button><span id="page"></span>
+</footer>
+
+<script>
+const $ = id => document.getElementById(id);
+const STATES = {
+  failed: "Failed", missed: "Ran, found no update", waiting: "Newest not tried yet", running: "Running now", pr: "PR open", closed: "PR merged or closed",
+  skipped: "Skipped by bot", current: "Nothing newer", untracked: "Not tracked",
+};
+const COLUMNS = [["attr", "Package"], [null, "In nixos-unstable"], [null, "Newest"], ["state", "r-ryantm status"],
+  ["eta", "Next r-ryantm run"], ["pr", "Open PR"]];
+const PAGE = 100;
+
+// The view lives in the URL, so reload and bookmarks keep it.
+const view = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
+let latest = 0;
+
+// textContent only: titles, descriptions and logs are untrusted text.
+function el(tag, props = {}, ...children) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children.filter(c => c != null));
+  return e;
+}
+const link = (href, text) => /^https?:\/\//.test(href || "") ? el("a", {href, target: "_blank", rel: "noreferrer"}, text) : null;
+const day = t => new Date(t * 1000).toLocaleDateString(undefined, {month: "short", day: "numeric"});
+function relative(t) {
+  const s = t - Date.now() / 1000, f = new Intl.RelativeTimeFormat(undefined, {numeric: "auto"});
+  for (const [unit, size] of [["day", 86400], ["hour", 3600]]) if (Math.abs(s) >= size) return f.format(Math.round(s / size), unit);
+  return f.format(Math.round(s / 60), "minute");
+}
+
+function nextRun(r) {
+  if (r.state === "running") return [el("div", {}, "Now")];
+  if (!r.eta) return [el("div", {className: "sub"}, r.state === "untracked" ? "Never" : "Not queued")];
+  const again = ["failed", "missed", "skipped"].includes(r.state) ? "Retry " : "";
+  const when = r.eta - Date.now() / 1000 < 86400 ? "within a day" : `~${day(r.eta)}, ${relative(r.eta)}`;
+  return [el("div", {className: "when"}, again + when),
+    el("div", {className: "sub"}, `#${r.pos.toLocaleString()} in queue`)];
+}
+
+function pullRequest(r) {
+  if (r.pr) return [link(`https://github.com/NixOS/nixpkgs/pull/${r.pr}`, `#${r.pr}`),
+    el("div", {className: "sub", title: r.pr_title},
+      `${r.pr_title.match(/(?:->|→) ([^\s;,]+)/)?.[1] || ""} by ${r.pr_author}${r.pr_draft ? ", draft" : ""}`)];
+  if (r.prepared?.pr_url) return [link(r.prepared.pr_url, "Submitted by you")];
+  if (r.prepared) return [el("div", {}, r.prepared.ok ? "Ready for your review" : "Local checks failed")];
+  return [];
+}
+
+function renderRow(r) {
+  const ran = r.last_run ? `Last run ${day(r.last_run)}, ${relative(r.last_run)}` : "Never ran";
+  const name = el("button", {className: "attr mono"}, r.attr);
+  name.setAttribute("aria-expanded", "false");
+  const tr = el("tr", {className: "row"},
+    el("td", {}, name, el("div", {className: "sub", title: r.description || ""}, r.description || "")),
+    el("td", {className: "mono"}, r.version || "?"),
+    el("td", {className: "mono new"}, r.newest || ""),
+    el("td", {}, el("div", {className: `state ${r.state}`}, STATES[r.state]),
+      r.reason ? el("div", {className: "sub", title: r.reason}, r.reason) : null,
+      r.state === "untracked" ? null : el("div", {className: "sub"}, ran)),
+    el("td", {}, ...nextRun(r)),
+    el("td", {}, ...pullRequest(r)));
+  tr.onclick = e => { if (!e.target.closest("a") && !getSelection().toString()) toggle(tr, name, r); };
+  return tr;
+}
+
+async function toggle(tr, name, r) {
+  if (tr.nextSibling?.classList?.contains("detail")) {
+    tr.nextSibling.remove();
+    return name.setAttribute("aria-expanded", "false");
+  }
+  name.setAttribute("aria-expanded", "true");
+  const file = (r.file || "").replace(/:(\d+)$/, "#L$1");
+  const log = el("div", {}, r.state === "untracked" ? "" : "Loading r-ryantm log...");
+  const command = r.prepared && !r.prepared.pr_url ? (r.prepared.ok ? "submit" : "check") : "prepare";
+  tr.after(el("tr", {className: "detail"}, el("td", {colSpan: COLUMNS.length},
+    r.description ? el("p", {}, r.description) : null,
+    r.maintainers?.trim() ? el("p", {}, "Maintainers: " + r.maintainers.trim().split(" ").join(", ")) : null,
+    el("p", {}, link(r.homepage, "Homepage"), link(r.changelog, "Changelog"), link(r.newest_url, "Releases"),
+      file ? link(`https://github.com/NixOS/nixpkgs/blob/master/${file}`, "Nix source") : null),
+    r.state === "pr" ? null : el("p", {}, el("code", {}, `./nixbump.py ${command} ${r.attr}`)),
+    log)));
+  if (r.state === "untracked") return;
+  try {
+    const data = await (await fetch("/api/log?attr=" + encodeURIComponent(r.attr))).json();
+    log.replaceChildren(...(data.error ? [data.error] : [link(data.url, "Full r-ryantm log"), el("pre", {}, data.tail)]));
+    const pre = log.querySelector("pre");
+    if (pre) pre.scrollTop = pre.scrollHeight;
+  } catch { log.textContent = "Could not load the log. Collapse and expand to retry."; }
+}
+
+function set(changes) {
+  Object.assign(view, {offset: ""}, changes);
+  for (const k in view) if (!view[k]) delete view[k];
+  history.replaceState(null, "", "#" + new URLSearchParams(view));
+  load();
+}
+
+async function load() {
+  const turn = ++latest;
+  let data;
+  try {
+    const res = await fetch("/api/rows?" + new URLSearchParams(view));
+    if (!res.ok) throw new Error(res.status);
+    data = await res.json();
+  } catch { $("updated").textContent = "Cannot reach nixbump. Is `nixbump.py serve` running?"; return; }
+  if (turn !== latest) return;  // a newer request is on its way
+  $("mineLabel").textContent = data.login ? `Packages I maintain (${data.login})` : "Packages I maintain";
+  $("updated").textContent = data.updated ? `Data from ${relative(data.updated)}` : "First download running, takes a few minutes";
+  if (!data.updated) setTimeout(load, 5000);
+
+  const all = Object.values(data.counts).reduce((a, b) => a + b, 0);
+  $("states").replaceChildren(...[["", "All"], ...Object.entries(STATES)].map(([key, label]) => {
+    const b = el("button", {onclick: () => set({state: key})}, label, el("span", {}, (key ? data.counts[key] || 0 : all).toLocaleString()));
+    b.setAttribute("aria-pressed", (view.state || "") === key);
+    return b;
+  }));
+  $("head").replaceChildren(...COLUMNS.map(([key, label]) => {
+    if (!key) return el("th", {}, label);
+    const active = (view.sort || "attr") === key, desc = view.dir === "desc";
+    const th = el("th", {}, el("button", {onclick: () => set({sort: key, dir: active && !desc ? "desc" : ""})},
+      label + (active ? (desc ? " ↓" : " ↑") : "")));
+    if (active) th.setAttribute("aria-sort", desc ? "descending" : "ascending");
+    return th;
+  }));
+  $("rows").replaceChildren(...(data.rows.length ? data.rows.map(renderRow)
+    : [el("tr", {}, el("td", {colSpan: COLUMNS.length}, data.updated ? "No packages match these filters." : ""))]));
+
+  const total = view.state ? data.counts[view.state] || 0 : all, offset = +view.offset || 0;
+  $("page").textContent = total ? `${(offset + 1).toLocaleString()} to ${(offset + data.rows.length).toLocaleString()} of ${total.toLocaleString()}` : "";
+  $("prev").disabled = !offset;
+  $("next").disabled = offset + PAGE >= total;
+}
+
+const go = delta => { set({offset: String(Math.max((+view.offset || 0) + delta, 0) || "")}); scrollTo(0, 0); };
+$("prev").onclick = () => go(-PAGE);
+$("next").onclick = () => go(PAGE);
+$("q").value = view.q || "";
+$("mine").checked = !!view.mine;
+$("outdated").checked = !!view.outdated;
+let typing;
+$("q").oninput = e => { clearTimeout(typing); typing = setTimeout(() => set({q: e.target.value}), 200); };
+$("mine").onchange = e => set({mine: e.target.checked ? "1" : ""});
+$("outdated").onchange = e => set({outdated: e.target.checked ? "1" : ""});
+load();
+</script>
+</html>
