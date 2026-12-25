@@ -54,4 +54,4 @@ nixbump checks Cloudflare's signature on every request itself, so a mistake in t
 
 Tests: `python3 test_nixbump.py`
 
-The code was written with Claude Code (Claude Opus 5.6).
+The code was written with pi (Claude Opus 5.6).
