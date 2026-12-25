@@ -593,6 +593,8 @@ def save_file(attr, data):
         if not isinstance(text, str) or not text.strip():
             raise RuntimeError("refusing to save an empty file")
         tree, text = info["tree"], text.replace("\r\n", "\n").rstrip("\n") + "\n"
+        if text == before["text"]:
+            return before  # nothing to save, so the passed checks still count
         if name == MESSAGE:
             run("git", "commit", "--amend", "--only", "--quiet", "-m", text, cwd=tree, capture=True)
         else:
@@ -603,6 +605,8 @@ def save_file(attr, data):
             except subprocess.CalledProcessError as e:
                 path.write_text(before["text"])
                 raise RuntimeError(f"Not saved.\n{(e.stderr or '').strip()[-900:]}") from None
+            if path.read_bytes().decode() == before["text"]:
+                return before  # the formatter undid the edit
             run("git", "add", "--", name, cwd=tree)
             run("git", "commit", "--amend", "--no-edit", "--quiet", cwd=tree, capture=True)
         info.update(ok=False, built=False, edited=True)

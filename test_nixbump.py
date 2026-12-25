@@ -233,6 +233,16 @@ with tempfile.TemporaryDirectory() as tmp:
         except RuntimeError:
             assert (tree / "pkgs/hello/default.nix").read_text() == "fixed\n"
 
+    # Saving nothing keeps the commit and the passed checks.
+    n.save_record({**n.load_record("hello"), "ok": True})
+    head = git("rev-parse", "HEAD")
+    assert n.save_file("hello", {**saved}) == saved
+    n.format_files = lambda tree, names: (tree_file := pathlib.Path(tree, names[0])).write_text(tree_file.read_text().rstrip() + "\n")
+    assert n.save_file("hello", {**saved, "text": "fixed  "}) == saved
+    message = n.read_file(info, n.MESSAGE)
+    assert n.save_file("hello", message) == message
+    assert n.load_record("hello")["ok"] and git("rev-parse", "HEAD") == head
+
     def refuse(tree, names):
         raise subprocess.CalledProcessError(1, "treefmt", stderr="unexpected end of file")
 
