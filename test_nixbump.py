@@ -102,9 +102,9 @@ template = """
 """
 info = {"changelog": "https://c", "diff_url": None, "tests": [], "smoke": None, "new": "1.1"}
 body = n.pr_body(template, info, "x86_64-linux", r"mine \1")
-assert body.startswith("mine \\1") and "summarise" not in body and "Automation disclosure" in body
+assert body.startswith("mine \\1") and "summarise" not in body and "nixbump" not in body
 assert body.count("[x]") == 3 and "[x] x86_64-linux" in body, body  # claims only what was done
-assert "testVersion" not in body
+assert n.pr_body(template, {**info, "changelog": None}, "x86_64-linux").startswith("## Things done")
 body = n.pr_body(template, {**info, "tests": ["t"], "smoke": "a --version"}, "x86_64-linux", "", True)
 assert body.count("[x]") == 5 and "[ ] Ran `nixpkgs-review`" in body
 
@@ -280,4 +280,58 @@ with tempfile.TemporaryDirectory() as tmp:
         except RuntimeError:
             assert git("rev-parse", "HEAD") == head
     git("fsck", "--strict")
+
+    # A branch on top of an update: only its own commits, and no submission before the update is in master.
+    git("update-ref", "refs/remotes/upstream/master", base)
+    real_run, n.package_info = n.run, lambda tree, attr: {"version": "1.1"}
+    n.run = lambda *cmd, **kw: True if cmd[:2] == ("git", "fetch") else real_run(*cmd, **kw)
+    n.save_record({**n.load_record("hello"), "head": git("rev-parse", "HEAD").strip(), "ok": True})
+    git("switch", "-q", "-c", "fix/hello")
+    update = git("rev-parse", "HEAD").strip()
+    (tree / "pkgs/hello/default.nix").write_text("clean\n")
+    git("commit", "-qam", "hello: clean up")
+    n.add(tree)
+    key = "branch+fix-hello"
+    own = n.load_record(key)
+    assert (own["base"], own["branch"], own["attr"], own["title"]) == (update, "fix/hello", "hello", "hello: clean up")
+    assert [c["message"] for c in n.commits(own)] == ["hello: clean up"] and n.known(key) and not n.known("branch+nope")
+    n.save_record({**own, "ok": True, "edited": False, "head": git("rev-parse", "HEAD").strip()})
+    view = n.query_rows(n.db(), {})
+    assert [b["key"] for b in view["branches"]] == [key] and view["rows"][0]["prepared"]["branch"] is None
+    good = {"head": git("rev-parse", "HEAD").strip(), "confirm": "fix/hello", "title": "t", "body": "why"}
+    sent.clear()
+    for refused in ("not in master",):
+        try:
+            n.submit_from_dashboard(key, good)
+            raise SystemExit("must wait for the update")
+        except RuntimeError as e:
+            assert refused in str(e) and not sent
+    # The update lands with another commit id: rebasing keeps only the branch's own commit.
+    git("update-ref", "refs/remotes/upstream/master", git("commit-tree", f"{update}^{{tree}}", "-p", base, "-m", "merged").strip())
+    assert "Rebased" in n.rebase(key, {})["note"] and "nothing to rebase" in n.rebase(key, {})["note"]
+    own = n.load_record(key)
+    assert not own["ok"] and [c["message"] for c in n.commits(own)] == ["hello: clean up"] and n.in_master(own)
+    assert git("branch", "--show-current").strip() == "fix/hello"
+    good["head"] = git("rev-parse", "HEAD").strip()
+    n.save_record({**own, "ok": True, "head": good["head"]})
+    for change in ({"confirm": "1.1"}, {"body": "## Things done\n- [ ] x"}):
+        try:
+            n.submit_from_dashboard(key, {**good, **change})
+            raise SystemExit(f"must refuse {change}")
+        except RuntimeError:
+            assert not sent
+    assert n.submit_from_dashboard(key, good) == {"review_started": True} and sent == [("t", "why")]
+    # A conflict changes nothing.
+    n.save_record({**own, "base": update})
+    (tree / "pkgs/hello/default.nix").write_text("other\n")
+    git("update-ref", "refs/remotes/upstream/master", git("commit-tree", git("stash", "create").strip() + "^{tree}", "-p", base, "-m", "conflict").strip())
+    git("checkout", "-q", "--", ".")
+    head = git("rev-parse", "HEAD")
+    try:
+        n.rebase(key, {})
+        raise SystemExit("must report the conflict")
+    except RuntimeError as e:
+        assert "nothing was changed" in str(e) and git("rev-parse", "HEAD") == head and git("status", "--porcelain") == ""
+    n.discard(key, {})
+    assert tree.exists() and not n.known(key)  # your worktree stays
 print("ok")

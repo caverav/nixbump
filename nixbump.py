@@ -7,6 +7,7 @@
                                    (default: every outdated package you maintain)
   nixbump.py check ATTR            re-test a worktree after you fixed it by hand
   nixbump.py submit ATTR           show you the diff, ask, open a draft PR, start nixpkgs-review-gha
+  nixbump.py add WORKTREE          put a branch of your own in the dashboard, to test and submit it there
 
 Submitting needs a person on purpose, at a terminal or in the dashboard. The nixpkgs
 automation policy forbids automated contributions without manual review:
@@ -57,11 +58,11 @@ ACCESS_TEAM = os.environ.get("NIXBUMP_ACCESS_TEAM", "")
 ACCESS_AUD = os.environ.get("NIXBUMP_ACCESS_AUD", "")
 ACCESS_EMAILS = os.environ.get("NIXBUMP_ACCESS_EMAILS", "").lower().split()
 
-REPO = "https://github.com/caverav/nixbump"
 LOGS = "https://nixpkgs-update-logs.nixos.org"
 PACKAGES = "https://channels.nixos.org/nixos-unstable/packages.json.br"
 REFRESH_EVERY = 3600
 LOG_DAYS = 14  # one r-ryantm cycle is about 11.5 days
+BRANCH = "branch+"  # records of your own branches; other records are named after their package
 ATTR_RE = re.compile(r"[A-Za-z0-9_+.\-]+")
 
 SCHEMA = """
@@ -427,7 +428,7 @@ def prepared():
     out = {}
     for path in PREPARED.glob("*.json"):
         info = json.loads(path.read_text())
-        out[info["attr"]] = {k: info.get(k) for k in ("new", "ok", "pr_url")}
+        out[path.stem] = {k: info.get(k) for k in ("ok", "pr_url", "branch", "title")}
     return out
 
 
@@ -456,6 +457,7 @@ def query_rows(conn, params):
     return {
         "login": get_meta(conn, "login"), "updated": int(get_meta(conn, "updated") or 0),
         "counts": counts, "rows": [{**dict(r), "prepared": ready.get(r["attr"])} for r in rows],
+        "branches": [{**info, "key": key} for key, info in sorted(ready.items()) if info["branch"]],
     }
 
 
@@ -515,7 +517,7 @@ def discard(attr, _):
     with JOB_LOCK:
         if (busy := running_job()) and busy["attr"] == attr:
             raise RuntimeError("cancel the running job first")
-        if (tree := tree_path(attr)).exists():
+        if not attr.startswith(BRANCH) and (tree := tree_path(attr)).exists():  # your own worktree stays
             run("git", "worktree", "remove", "--force", tree, cwd=NIXPKGS)
         record_path(attr).unlink(missing_ok=True)
         (JOBS / f"{attr}.log").unlink(missing_ok=True)
@@ -544,7 +546,7 @@ def try_command(attr, data):
     out = run(
         "nix", "build", "--no-link", "--print-out-paths", *restricted(info["tree"]), "--impure", "--expr", TRY,
         "--argstr", "tree", info["tree"],
-        "--argstr", "attr", attr, "--argstr", "command", command, capture=True,
+        "--argstr", "attr", info["attr"], "--argstr", "command", command, capture=True,
     )
     return {"output": tail(out, 20_000)}
 
@@ -621,6 +623,36 @@ def reword(attr, data):
         return {}
 
 
+def in_master(info):
+    return run("git", "merge-base", "--is-ancestor", info["base"], "upstream/master", cwd=info["tree"], check=False)
+
+
+def rebase(attr, _):
+    """Move a branch onto the current master, unless it already starts there."""
+    with JOB_LOCK:
+        info = load_for_edit(attr)
+        tree = info["tree"]
+        if not info.get("branch"):
+            raise RuntimeError("only for your own branches")
+        if run("git", "status", "--porcelain", cwd=tree, capture=True):
+            raise RuntimeError(f"uncommitted changes in {tree}; commit them first")
+        run("git", "fetch", "--quiet", "upstream", "master", cwd=tree, capture=True)
+        if in_master(info):
+            return {"note": "It already starts from a commit in master, so there is nothing to rebase."}
+        onto = run("git", "rev-parse", "upstream/master", cwd=tree, capture=True)
+        try:
+            run("git", "rebase", "--quiet", "--onto", onto, info["base"], cwd=tree, capture=True)
+        except subprocess.CalledProcessError:
+            run("git", "rebase", "--abort", cwd=tree, check=False)
+            raise RuntimeError(
+                "It does not apply to master, so nothing was changed. If it builds on another update, "
+                "get that one merged first. Otherwise resolve the conflicts in a terminal."
+            ) from None
+        info.update(base=onto, ok=False, built=False, edited=True)
+        save_record(info)
+        return {"note": "Rebased. Test it again before you submit."}
+
+
 def save_file(attr, data):
     """Write one file, format it, and fold it into the update's last commit."""
     with JOB_LOCK:
@@ -656,11 +688,13 @@ def submit_from_dashboard(attr, data):
         info = ready_to_submit(attr)
         if data.get("head") != info["head"]:
             raise RuntimeError("the update changed since you opened it; review it again")
-        if str(data.get("confirm")).strip() != info["new"]:
-            raise RuntimeError(f"type {info['new']} to confirm; nothing was sent")
+        if str(data.get("confirm")).strip() != confirm_word(info):
+            raise RuntimeError(f"type {confirm_word(info)} to confirm; nothing was sent")
         title, body = str(data.get("title") or "").strip(), str(data.get("body") or "").strip()
         if not title or "\n" in title or not body:
             raise RuntimeError("the pull request needs a one-line title and a description")
+        if info.get("branch") and body.startswith("## Things done"):
+            raise RuntimeError("say what the branch changes and why, in your own words")
         info["title"] = title
         return {"review_started": open_draft_pr(info, body)}
 
@@ -697,6 +731,9 @@ def update_view(attr):
         view["files"] = [] if info.get("pr_url") else editable(info)
         view["commits"] = commits(info)
         view["branch"] = f"{login(db())}:{branch_name(info)}"
+        view["confirm"] = confirm_word(info)
+        if info.get("branch") and not info.get("pr_url") and not in_master(info):
+            view["waits_for"] = run("git", "log", "-1", "--format=%s", info["base"], cwd=info["tree"], capture=True)
         if info["ok"]:
             view["body"] = compose(info)
     return view
@@ -756,6 +793,7 @@ ACTIONS = {
     "/api/try": try_command,
     "/api/save": save_file,
     "/api/reword": reword,
+    "/api/rebase": rebase,
     "/api/submit": submit_from_dashboard,
 }
 
@@ -834,6 +872,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def known(attr):
+    if attr.startswith(BRANCH):
+        return bool(ATTR_RE.fullmatch(attr)) and record_path(attr).exists()
     found = db().execute("SELECT 1 FROM row WHERE attr = ?", (attr,)).fetchone()
     return bool(found and ATTR_RE.fullmatch(attr))
 
@@ -887,19 +927,21 @@ def record_path(attr):
 
 
 def tree_path(attr):
+    if attr.startswith(BRANCH):
+        return pathlib.Path(load_record(attr)["tree"])
     return WORKTREES / f"nixbump-{attr}"
 
 
 def load_record(attr):
     path = record_path(attr)
     if not path.exists():
-        raise RuntimeError(f"{attr} is not prepared. Run: nixbump.py prepare {attr}")
+        raise RuntimeError(f"{attr} is not in nixbump. Run: nixbump.py prepare {attr}")
     return json.loads(path.read_text())
 
 
 def save_record(info):
     PREPARED.mkdir(parents=True, exist_ok=True)
-    record_path(info["attr"]).write_text(json.dumps(info, indent=2))
+    record_path(info.get("key", info["attr"])).write_text(json.dumps(info, indent=2))
 
 
 PKG_INFO = """p: {
@@ -958,7 +1000,7 @@ def open_prs(attr):
 
 
 def prepare(attr, version_cmd=None, smoke=True):
-    if not ATTR_RE.fullmatch(attr):
+    if not ATTR_RE.fullmatch(attr) or attr.startswith(BRANCH):
         raise RuntimeError(f"unsupported attribute name {attr!r}")
     if existing := open_prs(attr):
         raise RuntimeError(f"open PR already exists: {existing[0]}")
@@ -1013,17 +1055,48 @@ def bump(attr, tree):
     })
 
 
-def check(attr, version_cmd=None, smoke=True):
+def add(worktree):
+    """Track a worktree with a branch of yours. The package comes from its first commit title."""
+    tree = pathlib.Path(worktree).resolve()
+    branch = run("git", "branch", "--show-current", cwd=tree, capture=True)
+    if not branch:
+        raise RuntimeError(f"{tree} has no branch checked out")
+    run("git", "fetch", "--quiet", "upstream", "master", cwd=tree)
+    base = run("git", "merge-base", "HEAD", "upstream/master", cwd=tree, capture=True)
+    # Commits of an update that is still in nixbump belong to that update, not to this branch.
+    for path in PREPARED.glob("*.json"):
+        head = json.loads(path.read_text()).get("head")
+        if head and run("git", "merge-base", "--is-ancestor", head, "HEAD", cwd=tree, check=False):
+            if head != run("git", "rev-parse", "HEAD", cwd=tree, capture=True):
+                base = head
+    subjects = run("git", "log", "--reverse", "--format=%s", f"{base}..HEAD", cwd=tree, capture=True).splitlines()
+    if not subjects:
+        raise RuntimeError(f"{branch} has no commits of its own")
+    attr = subjects[0].partition(":")[0]
+    if not ATTR_RE.fullmatch(attr):
+        raise RuntimeError(f"the first commit title must start with a package name, like 'hello: fix build': {subjects[0]}")
+    key = BRANCH + re.sub(r"[^A-Za-z0-9_.\-]", "-", branch)
+    if record_path(key).exists():
+        raise RuntimeError(f"{branch} is in nixbump already")
+    version = package_info(tree, attr)["version"]
+    save_record({
+        "key": key, "branch": branch, "attr": attr, "old": version, "new": version, "title": subjects[0],
+        "tree": str(tree), "base": base, "changelog": None, "diff_url": None, "ok": False, "edited": True,
+    })
+    print(f"added {branch} with {len(subjects)} commits. Open the dashboard, or run: nixbump.py check {key}")
+
+
+def check(key, version_cmd=None, smoke=True):
     """Build and test exactly what is committed in the worktree, and record the result."""
-    info = load_record(attr)
-    tree = info["tree"]
+    info = load_record(key)
+    tree, attr = info["tree"], info["attr"]
     info.update(ok=False, built=False, edited=False, tests=[], smoke=None)
     save_record(info)
     if run("git", "status", "--porcelain", cwd=tree, capture=True):
         raise RuntimeError(f"uncommitted changes in {tree}; commit them first")
     head = run("git", "rev-parse", "HEAD", cwd=tree, capture=True)
     pkg = package_info(tree, attr)
-    fix = f"Fix it in {tree}, commit, then run: nixbump.py check {attr}"
+    fix = f"Fix it in {tree}, commit, then run: nixbump.py check {key}"
     if not run("nix", "build", "-L", "--no-link", *in_tree(tree), attr, check=False):
         raise RuntimeError(f"build failed. {fix}")
     info.update(built=True, main_program=pkg["mainProgram"])
@@ -1043,27 +1116,17 @@ def check(attr, version_cmd=None, smoke=True):
                 f"{fix} (--version-cmd CMD or --no-smoke if the test itself is wrong)"
             )
         info["smoke"] = version_cmd
-    if pkg["version"] != info["new"]:
+    if pkg["version"] != info["new"] and not info.get("branch"):
         info["title"] = f"{attr}: {info['old']} -> {pkg['version']}"
     info.update(ok=True, head=head, new=pkg["version"], tests=pkg["tests"])
     save_record(info)
-    print(f"\n{attr} {info['old']} -> {info['new']} is ready. Review and submit: nixbump.py submit {attr}")
+    print(f"\n{info['title']}: checks passed. Review and submit: nixbump.py submit {key}")
 
 
 def pr_body(template, info, system, summary="", ran_by_hand=False):
     links = [f"- Changelog: {info['changelog']}"] * bool(info["changelog"])
     links += [f"- Upstream diff: {info['diff_url']}"] * bool(info["diff_url"])
-    did = ["built the package"]
-    if info["tests"]:
-        did.append("built `passthru.tests`")
-    if info["smoke"]:
-        did.append(f"checked with `testers.testVersion` that `{info['smoke']}` reports {info['new']}")
-    intro = "\n\n".join(filter(None, [
-        summary,
-        "\n".join(links),
-        f"Automation disclosure: [nixbump]({REPO}), a script without LLM, ran `nix-update` or the package's update script, then "
-        + " and ".join(did) + f" on {system}. I reviewed the diff before opening this PR.",
-    ]))
+    intro = "\n\n".join(filter(None, [summary, "\n".join(links)]))
     body = re.sub(r"^\s*<!--.*?-->", lambda _: intro, template, count=1, flags=re.S)
     if intro not in body:
         body = f"{intro}\n\n{template}"
@@ -1071,7 +1134,7 @@ def pr_body(template, info, system, summary="", ran_by_hand=False):
     tick += ["[Package tests]"] * bool(info["tests"]) + ["Basic functionality of all binary files"] * ran_by_hand
     for text in tick:
         body = body.replace(f"- [ ] {text}", f"- [x] {text}")
-    return body
+    return body.lstrip()
 
 
 def compose(info, summary="", ran_by_hand=False):
@@ -1081,7 +1144,11 @@ def compose(info, summary="", ran_by_hand=False):
 
 
 def branch_name(info):
-    return f"{info['attr']}-{info['new']}"
+    return info.get("branch") or f"{info['attr']}-{info['new']}"
+
+
+def confirm_word(info):
+    return info.get("branch") or info["new"]
 
 
 def changed_since_test(info):
@@ -1097,7 +1164,11 @@ def ready_to_submit(attr):
         raise RuntimeError(f"checks have not passed. Run: nixbump.py check {attr}")
     if changed_since_test(info):
         raise RuntimeError(f"worktree changed after testing. Commit, then run: nixbump.py check {attr}")
-    if existing := open_prs(attr):
+    if info.get("branch"):
+        run("git", "fetch", "--quiet", "upstream", "master", cwd=info["tree"], capture=True)
+        if not in_master(info):
+            raise RuntimeError("it builds on a commit that is not in master yet; get that merged first, then rebase")
+    elif existing := open_prs(attr):
         raise RuntimeError(f"open PR already exists: {existing[0]}")
     return info
 
@@ -1129,7 +1200,7 @@ def submit(attr):
     run("git", "--paginate", "log", "--reverse", "--stat", "-p", f"{info['base']}..HEAD", cwd=tree)
     print(f"\nChangelog:     {info['changelog'] or 'none in meta.changelog, look for it upstream'}")
     print(f"Upstream diff: {info['diff_url'] or 'not available'}")
-    print(f"Try it:        nix shell -f {tree} {attr}\n")
+    print(f"Try it:        nix shell -f {tree} {info['attr']}\n")
     ran = input("Did you run it yourself and check that its binaries basically work? [y/N] ").strip().lower() == "y"
     summary = input("Summary in your own words (optional, no LLM text): ").strip()
     body = compose(info, summary, ran)
@@ -1138,7 +1209,7 @@ def submit(attr):
     print(f"This pushes to {user}/nixpkgs and opens a public draft PR as {user}.")
     print("If an LLM helped you fix anything, stop and add an `Assisted-by: TOOL (MODEL VERSION)` commit trailer.")
     print("By confirming you say that you read the diff and changelog, and can answer for this change.")
-    if input(f"Type the new version ({info['new']}) to confirm: ").strip() != info["new"]:
+    if input(f"Type {confirm_word(info)} to confirm: ").strip() != confirm_word(info):
         die("not confirmed, nothing was sent")
 
     started = open_draft_pr(info, body)
@@ -1181,6 +1252,7 @@ def main():
         p.add_argument("--version-cmd", help="command that prints the version (default: MAINPROGRAM --version)")
         p.add_argument("--no-smoke", action="store_true", help="skip the version check; the PR will not claim it")
     sub.add_parser("submit").add_argument("attr")
+    sub.add_parser("add").add_argument("worktree")
     args = parser.parse_args()
     os.environ.setdefault("NIXPKGS_ALLOW_UNFREE", "1")  # you chose the package; for nix-update
     if args.cmd == "serve":
@@ -1194,6 +1266,8 @@ def main():
             check(args.attr[0], args.version_cmd, not args.no_smoke)
         elif args.cmd == "submit":
             submit(args.attr)
+        elif args.cmd == "add":
+            add(args.worktree)
     except (RuntimeError, subprocess.CalledProcessError) as e:
         die(describe(e))
 

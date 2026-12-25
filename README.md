@@ -26,9 +26,17 @@ The estimate is the package's position in r-ryantm's real queue divided by its p
 
 `prepare` works in a git worktree and submits nothing. It runs `nix-update` (or the package's update script), commits, builds the package and its `passthru.tests`, and checks `--version` with `testers.testVersion` inside the Nix sandbox.
 
-`submit` shows you the diff and the PR text and asks you to confirm. Then it pushes to your fork, opens a draft PR that discloses the automation, and starts [nixpkgs-review-gha](https://github.com/Defelo/nixpkgs-review-gha) in your fork with `on-success=nothing`. Marking the PR ready is up to you.
+`submit` shows you the diff and the PR text and asks you to confirm. Then it pushes to your fork, opens a draft PR, and starts [nixpkgs-review-gha](https://github.com/Defelo/nixpkgs-review-gha) in your fork with `on-success=nothing`. Marking the PR ready is up to you.
 
 Both ways need a person to confirm, because the [nixpkgs automation policy](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#automationai-policy) does not allow automated contributions without manual review. PRs always target `master`; retarget mass rebuilds to `staging` yourself.
+
+## Your own branches
+
+```
+./nixbump.py add ~/prs/worktrees/semgrep-cleanup
+```
+
+puts a branch that is not a version update in the dashboard, with the same tests, editing, preview and submission. The package name comes from the first commit title. If the branch builds on an update that is still in nixbump, it can only be submitted after that update is in `master`.
 
 ## Setup
 

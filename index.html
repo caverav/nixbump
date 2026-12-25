@@ -20,7 +20,7 @@
   input[type=search] { font: inherit; padding: 7px 10px; width: min(340px, 100%); border: 1px solid var(--line);
     border-radius: 6px; background: var(--panel); color: inherit; }
   label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
-  nav { padding: 0 24px 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+  nav { padding: 0 24px 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 6px;
     padding: 4px 10px; cursor: pointer; }
   button:hover { border-color: var(--dim); }
@@ -92,6 +92,7 @@
   <label><input type="checkbox" id="outdated"> Newer version known</label>
   <span id="updated" role="status"></span>
 </header>
+<nav id="branches" aria-label="Your branches" hidden></nav>
 <nav id="states" aria-label="r-ryantm status"></nav>
 <main>
   <table>
@@ -110,6 +111,7 @@
     <ul id="uChecks"></ul>
     <div class="actions">
       <button id="uRun" class="primary"></button>
+      <button id="uRebase">Rebase onto master</button>
       <button id="uCancel">Cancel</button>
       <button id="uDiscard">Discard</button>
     </div>
@@ -128,7 +130,7 @@
       <span id="uSaved" role="status"></span>
     </div>
     <textarea id="uText" aria-label="File content" rows="24" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
-    <p>Saving formats the file and adds it to the update's commit. The commit message is further down, under Changes.</p>
+    <p>Saving formats the file and adds it to the last commit. Commit messages are further down, under Changes.</p>
   </details></section>
   <section id="uTryBox">
     <h3>Try it</h3>
@@ -274,10 +276,10 @@ function openUpdate(attr) {
   for (const id of ["uSummary", "uConfirm", "uVersionCmd", "uCommand", "uPrTitle", "uBody"]) $(id).value = "";
   for (const id of ["uRan", "uNoSmoke"]) $(id).checked = false;
   $("uOutput").hidden = true;
-  $("uTitle").textContent = attr;
+  $("uTitle").textContent = attr.replace("branch+", "");
   $("uStatus").textContent = "Loading...";
   fail();
-  for (const e of $("update").querySelectorAll("section:not(:first-of-type), #uRun, #uCancel, #uDiscard, #uOptions")) e.hidden = true;
+  for (const e of $("update").querySelectorAll("section:not(:first-of-type), #uRun, #uRebase, #uCancel, #uDiscard, #uOptions")) e.hidden = true;
   $("uChecks").replaceChildren();
   remember({update: attr});
   if (!$("update").open) $("update").showModal();
@@ -306,7 +308,8 @@ function renderUpdate(u) {
     running ? `${u.job.cancelled ? "Stopping" : u.job.cmd === "check" ? "Testing" : "Preparing"}, started ${relative(u.job.started)}`
     : rec?.pr_url ? "Submitted as a draft PR"
     : u.changed ? "The worktree changed after the last test. Commit your changes there, then test again."
-    : rec?.edited ? "Edited. Test it again before you submit."
+    : rec?.edited ? "Not tested since the last change. Test it before you submit."
+    : rec?.ok && u.waits_for ? `Checks passed, but this builds on “${u.waits_for}”, which is not in master yet. Get that merged first, then press Rebase onto master.`
     : rec?.ok ? "Checks passed. Review it below, then submit."
     : rec && u.job?.cancelled ? "Cancelled before the checks finished."
     : rec ? "Checks failed. The end of the log says why."
@@ -332,7 +335,8 @@ function renderUpdate(u) {
   $("uCancel").hidden = !running || !canAct;
   $("uCancel").textContent = u.job?.cancelled ? "Force stop" : "Cancel";
   $("uDiscard").hidden = running || !canAct || !(rec || u.has_tree);
-  $("uDiscard").textContent = rec?.pr_url ? "Remove local copy" : "Discard";
+  $("uRebase").hidden = !act || !rec?.branch;
+  $("uDiscard").textContent = rec?.branch ? "Remove from dashboard" : rec?.pr_url ? "Remove local copy" : "Discard";
   if (!canAct) fail(new Error(`Read-only: ${who} is not in NIXBUMP_ACCESS_EMAILS.`));
   else if (u.busy) fail(new Error(`${u.busy} is running now. One update runs at a time.`));
 
@@ -366,8 +370,8 @@ function renderUpdate(u) {
     if ($("uPrTitle").value === generated.title) $("uPrTitle").value = rec.title;
     generated.title = rec.title;
     for (const id of ["uPrTitle", "uBody", "uSummary"]) $(id).readOnly = !act;
-    $("uVersion").textContent = rec.new;
-    $("uSubmit").hidden = !act || u.changed;
+    $("uVersion").textContent = u.confirm;
+    $("uSubmit").hidden = !act || u.changed || !!u.waits_for;
     previewBody();
   }
   if (running) poll = setTimeout(refreshUpdate, 2000);
@@ -465,9 +469,10 @@ $("uSave").onclick = e => save(e.target);
 $("uSaveTest").onclick = async e => { if (rewording()) return needsSave(); if (!unsaved() || await save(e.target)) $("uRun").click(); };
 $("uRun").onclick = e => needsSave() || act(e.target, shown.record ? "/api/check" : "/api/prepare",
   {version_cmd: $("uVersionCmd").value, no_smoke: $("uNoSmoke").checked});
+$("uRebase").onclick = e => needsSave() || act(e.target, "/api/rebase", {}, out => setTimeout(() => { $("uStatus").textContent = out.note; }, 1500));
 $("uCancel").onclick = e => act(e.target, "/api/cancel");
 $("uDiscard").onclick = e => {
-  if (shown.record && !shown.record.pr_url && !confirm("Delete this worktree, with any changes you made in it?")) return;
+  if (shown.record && !shown.record.branch && !shown.record.pr_url && !confirm("Delete this worktree, with any changes you made in it?")) return;
   editing = null;
   act(e.target, "/api/discard");
 };
@@ -506,6 +511,9 @@ async function load() {
   $("updated").textContent = data.updated ? `Data from ${relative(data.updated)}` : "First download running, takes a few minutes";
   if (!data.updated) setTimeout(load, 5000);
 
+  $("branches").hidden = !data.branches.length;
+  $("branches").replaceChildren("Your branches:", ...data.branches.map(b => el("button", {onclick: () => openUpdate(b.key), title: b.title},
+    b.branch, el("span", {}, b.pr_url ? "submitted" : b.ok ? "checks passed" : "needs testing"))));
   const all = Object.values(data.counts).reduce((a, b) => a + b, 0);
   $("states").replaceChildren(...[["", "All"], ...Object.entries(STATES)].map(([key, label]) => {
     const b = el("button", {onclick: () => set({state: key})}, label, el("span", {}, (key ? data.counts[key] || 0 : all).toLocaleString()));
