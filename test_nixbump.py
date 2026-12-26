@@ -78,6 +78,15 @@ assert S("1.0", "1.1", fail, {"number": 1}, False, True) == "pr"
 assert S("1.0", "1.1", None, None, True, True) == "running"
 assert S("1.0", "1.1", ("1.1", "success", ""), None, False, True) == "closed"
 assert S("1.0", None, None, None, False, False) == "untracked"
+missed = (None, "noop", "diff was empty")
+assert S("1.0", "1.1", missed, None, False, True, "1.1") == "landed"  # merged, but not in the channel yet
+assert S("1.0", None, None, None, False, False, "1.1") == "landed"
+assert S("1.0", "1.2", missed, None, False, True, "1.1") == "missed"  # master is behind too
+assert S("1.0", "1.2", fail, None, False, True, "1.1") == "waiting"  # the failure was about 1.1, which landed
+assert S("1.0", "1.1", fail, None, False, True, "1.0") == "failed"
+assert S("1.0", "1.1", missed, {"number": 1}, False, True, "1.1") == "pr"
+assert n.python_alias({"python3": "3.14.1", "python314Packages.x": "1", "python315Packages.x": "1", "y": "2"}) == {
+    "python3": "3.14.1", "python3Packages.x": "1", "python315Packages.x": "1", "y": "2"}
 
 # Queue order: least recently started first; running and dequeued jobs do not count.
 with tempfile.TemporaryDirectory() as tmp:

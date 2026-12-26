@@ -29,7 +29,7 @@
   button:disabled { opacity: .4; cursor: default; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   main { overflow-x: auto; border-top: 1px solid var(--line); }
-  table { border-collapse: collapse; width: 100%; min-width: 960px; background: var(--panel); }
+  table { border-collapse: collapse; width: 100%; min-width: 1060px; background: var(--panel); }
   th { text-align: left; font-weight: 500; color: var(--dim); }
   th button { border: 0; padding: 0; color: inherit; }
   th, td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -40,9 +40,10 @@
   .attr { font-weight: 600; background: none; border: 0; padding: 0; text-align: left; }
   .sub { color: var(--dim); font-size: 12.5px; max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .new { color: var(--accent); font-weight: 600; }
-  .failed, .missed { color: var(--red); } .waiting, .running { color: var(--amber); } .pr, .closed { color: var(--green); }
+  .failed, .missed { color: var(--red); } .waiting, .running { color: var(--amber); } .pr, .closed, .landed { color: var(--green); }
   .skipped, .current, .untracked { color: var(--dim); }
   .state { font-weight: 600; }
+  .same { color: var(--dim); }
   .when { white-space: nowrap; }
   .when::first-letter { text-transform: uppercase; }
   a { color: var(--accent); }
@@ -165,11 +166,12 @@
 const $ = id => document.getElementById(id);
 const STATES = {
   failed: "Failed", missed: "Ran, found no update", waiting: "Newest not tried yet", running: "Running now", pr: "PR open", closed: "PR merged or closed",
-  skipped: "Skipped by bot", current: "Nothing newer", untracked: "Not tracked",
+  landed: "Updated in master", skipped: "Skipped by bot", current: "Nothing newer", untracked: "Not tracked",
 };
-const COLUMNS = [["attr", "Package"], [null, "In nixos-unstable"], [null, "Newest"], ["state", "r-ryantm status"],
+const COLUMNS = [["attr", "Package"], [null, "In nixos-unstable"], [null, "In master"], [null, "Newest"], ["state", "r-ryantm status"],
   ["eta", "Next r-ryantm run"], ["pr", "Pull request"]];
 const PAGE = 100;
+let hasMaster = false;
 
 // The view lives in the URL, so reload and bookmarks keep it.
 const view = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
@@ -206,7 +208,8 @@ function pullRequest(r) {
       `${r.pr_title.match(/(?:->|→) ([^\s;,]+)/)?.[1] || ""} by ${r.pr_author}${r.pr_draft ? ", draft" : ""}`)];
   if (r.prepared?.pr_url) return [updateButton(r, "Submitted")];
   if (r.prepared) return [updateButton(r, r.prepared.ok ? "Review update" : "Checks failed")];
-  return r.newest ? [updateButton(r, "Update")] : [];
+  const removed = hasMaster && r.master === null;
+  return r.newest && r.state !== "landed" && !removed ? [updateButton(r, "Update")] : [];
 }
 
 function renderRow(r) {
@@ -216,6 +219,8 @@ function renderRow(r) {
   const tr = el("tr", {className: "row"},
     el("td", {}, name, el("div", {className: "sub", title: r.description || ""}, r.description || "")),
     el("td", {className: "mono"}, r.version || "?"),
+    el("td", {className: "mono" + (r.master && r.master !== r.version ? " new" : " same")},
+      r.master || (hasMaster && r.version ? "removed" : "?")),
     el("td", {className: "mono new"}, r.newest || ""),
     el("td", {}, el("div", {className: `state ${r.state}`}, STATES[r.state]),
       r.reason ? el("div", {className: "sub", title: r.reason}, r.reason) : null,
@@ -545,7 +550,7 @@ async function load() {
     data = await res.json();
   } catch { $("updated").textContent = "Cannot reach nixbump. Is `nixbump.py serve` running?"; return; }
   if (turn !== latest) return;  // a newer request is on its way
-  [canAct, who] = [data.can_act, data.who];
+  [canAct, who, hasMaster] = [data.can_act, data.who, data.has_master];
   $("mineLabel").textContent = data.login ? `Packages I maintain (${data.login})` : "Packages I maintain";
   $("updated").textContent = data.updated ? `Data from ${relative(data.updated)}` : "First download running, takes a few minutes";
   if (!data.updated) setTimeout(load, 5000);

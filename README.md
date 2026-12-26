@@ -12,6 +12,8 @@ For every package in nixos-unstable: the newest known version, the result of r-r
 
 The estimate is the package's position in r-ryantm's real queue divided by its pace over the last 3 days. Expect it to be right to about a day.
 
+nixos-unstable lags behind `master`, where updates are merged. With a nixpkgs clone and Nix, the dashboard also shows the version in `master`, and marks updates that are merged already. This keeps a second worktree of about 450 MB in the cache, and takes about 10 seconds and 4 GB of memory at each refresh.
+
 "Newest" comes from the GitHub and Repology data r-ryantm uses, and is sometimes wrong.
 
 **Update** next to a package opens a panel that does the whole job: prepare the update and follow the log, run commands with the new package, edit the package when the build breaks, read the diff, preview the exact PR text, and submit it after you type the version to confirm. Edits are formatted and become part of the update's commit. Commit messages and the PR title and description can be edited too. One update runs at a time.
@@ -46,7 +48,7 @@ puts a branch that is not a version update in the dashboard, with the same tests
 
 ## Setup
 
-Needs Python 3.12, `git`, `nix`, `brotli`, and `gh` (logged in). The dashboard alone needs only Python, `brotli` and `gh`.
+Needs Python 3.12, `git`, `nix`, `brotli`, and `gh` (logged in). The dashboard alone needs only Python, `brotli` and `gh`, but then does not know about `master`.
 
 | Variable | Default | |
 | --- | --- | --- |

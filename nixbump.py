@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS pkg (attr TEXT PRIMARY KEY, pname TEXT, version TEXT,
 CREATE TABLE IF NOT EXISTS pr (number INTEGER PRIMARY KEY, title TEXT, author TEXT, draft INTEGER);
 CREATE TABLE IF NOT EXISTS run (attr TEXT PRIMARY KEY, day TEXT, new TEXT, outcome TEXT, reason TEXT);
 CREATE TABLE IF NOT EXISTS seen (file TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS row (attr TEXT PRIMARY KEY, version TEXT, maintainers TEXT, description TEXT,
+CREATE TABLE IF NOT EXISTS master (attr TEXT PRIMARY KEY, version TEXT);
+CREATE TABLE IF NOT EXISTS row (attr TEXT PRIMARY KEY, version TEXT, master TEXT, maintainers TEXT, description TEXT,
   homepage TEXT, changelog TEXT, file TEXT, newest TEXT, newest_url TEXT, state TEXT, reason TEXT,
   tried TEXT, last_run INTEGER, eta INTEGER, pos INTEGER,
   pr INTEGER, pr_title TEXT, pr_author TEXT, pr_draft INTEGER);
@@ -90,6 +91,10 @@ def db():
     conn = sqlite3.connect(CACHE / "cache.db", timeout=60)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 1:  # `row` had no master column; it is rebuilt anyway
+        conn.executescript("DROP TABLE IF EXISTS row; PRAGMA user_version = 1;" + SCHEMA)
+        conn.execute("DELETE FROM meta WHERE key = 'updated'")
+        conn.commit()
     conn.executescript(SCHEMA)
     return conn
 
@@ -209,10 +214,13 @@ def read_supervisor(path):
     return candidates, log, order, running
 
 
-def decide_state(version, newest, run, pr, is_running, tracked):
+def decide_state(version, newest, run, pr, is_running, tracked, master=None):
     """Return (state, reason). `run` is (new version, outcome, reason) or None."""
     if pr:
         return "pr", ""
+    if master and newer(master, version) and not (newest and newer(newest, master)):
+        return "landed", "Waiting for nixos-unstable to catch up"
+    version = master or version  # the bot and `prepare` work on master
     if is_running:
         return "running", ""
     if not tracked:
@@ -301,6 +309,53 @@ def refresh_packages(conn):
         set_meta(conn, "etag", resp.headers.get("ETag") or "")
 
 
+# The walk of pkgs/top-level/packages-info.nix, which makes the channel's package index, for versions only.
+MASTER_VERSIONS = """{ tree }:
+let
+  pkgs = import (/. + tree) { config = import (/. + tree + "/pkgs/top-level/packages-config.nix"); };
+  inherit (pkgs) lib;
+  walk = path: value:
+    if path == [ "AAAAAASomeThingsFailToEvaluate" ] || !(lib.isAttrs value) then [ ]
+    else if lib.isDerivation value then [ { name = lib.showAttrPath path; value = value.version or ""; } ]
+    else if value.recurseForDerivations or false then
+      lib.concatLists (lib.mapAttrsToList (name: walk (path ++ [ name ])) value)
+    else [ ];
+in
+builtins.toJSON (lib.listToAttrs (walk [ ] (lib.recurseIntoAttrs pkgs)))"""
+
+
+def python_alias(versions):
+    """r-ryantm and people say python3Packages, the index says python314Packages."""
+    prefix = "python" + "".join(versions["python3"].split(".")[:2]) + "Packages."
+    return {("python3Packages." + a[len(prefix):] if a.startswith(prefix) else a): v for a, v in versions.items()}
+
+
+def refresh_master(conn):
+    """Read every version in master, where updates are merged days before they reach the channel."""
+    if not NIXPKGS.exists() or not shutil.which("nix-instantiate"):
+        return  # optional: without a clone and Nix the dashboard shows the channel only
+    tree = CACHE / "master"
+    try:
+        run("git", "fetch", "--quiet", "upstream", "master", cwd=NIXPKGS, capture=True)
+        rev = run("git", "rev-parse", "upstream/master", cwd=NIXPKGS, capture=True)
+        if rev == get_meta(conn, "master_rev"):
+            return
+        if tree.exists():
+            run("git", "checkout", "--quiet", "--force", "--detach", rev, cwd=tree, capture=True)
+        else:
+            run("git", "worktree", "add", "--quiet", "--force", "--detach", tree, rev, cwd=NIXPKGS, capture=True)
+        versions = python_alias(json.loads(run(
+            "nix-instantiate", *restricted(tree), "--eval", "--raw", "--argstr", "tree", tree, "--expr", MASTER_VERSIONS,
+            capture=True,
+        )))
+    except subprocess.CalledProcessError as e:
+        return print(f"keeping the old versions of master: {describe(e)}", file=sys.stderr, flush=True)
+    with conn:
+        conn.execute("DELETE FROM master")
+        conn.executemany("INSERT INTO master VALUES (?, ?)", versions.items())
+        set_meta(conn, "master_rev", rev)
+
+
 def refresh_worker_logs(conn):
     today = dt.datetime.now(dt.timezone.utc).date()
     oldest = str(today - dt.timedelta(days=LOG_DAYS))
@@ -365,6 +420,7 @@ def rebuild(conn, state_db):
         for attr in pr_attrs(r["title"]):
             prs[attr] = r
     packages = {r["attr"]: dict(r) for r in conn.execute("SELECT * FROM pkg")}
+    masters = dict(conn.execute("SELECT attr, version FROM master").fetchall())
     for attr in order.keys() - packages.keys():  # queued by the bot, but not in the channel index
         packages[attr] = {"attr": attr, "version": ""}
     tracked = {(p.get("file"), p.get("pname")): a for a, p in packages.items() if a in log or a in order}
@@ -377,20 +433,23 @@ def rebuild(conn, state_db):
             newest = url = None
         pr = prs.get(attr)
         is_tracked = attr in log or attr in order
-        state, reason = decide_state(version, newest, runs.get(attr), pr, attr in running, is_tracked)
+        master = masters.get(attr)
+        state, reason = decide_state(version, newest, runs.get(attr), pr, attr in running, is_tracked, master)
+        if state == "landed":
+            newest = newest or master
         twin = tracked.get((p.get("file"), p.get("pname"))) if p.get("file") else None
         if state == "untracked" and twin:
             reason = f"Same package as {twin}"
         pos, eta = order.get(attr, (None, None))
         rows.append((
-            attr, version, p.get("maintainers"), p.get("description"), p.get("homepage"), p.get("changelog"),
+            attr, version, master, p.get("maintainers"), p.get("description"), p.get("homepage"), p.get("changelog"),
             p.get("file"), newest, url, state, reason, (runs.get(attr) or [None])[0],
             log[attr][0] if attr in log else None, eta, pos,
             *((pr["number"], pr["title"], pr["author"], pr["draft"]) if pr else (None,) * 4),
         ))
     with conn:
         conn.execute("DELETE FROM row")
-        conn.executemany(f"INSERT INTO row VALUES ({','.join('?' * 19)})", rows)
+        conn.executemany(f"INSERT INTO row VALUES ({','.join('?' * 20)})", rows)
         set_meta(conn, "updated", int(time.time()))
 
 
@@ -408,7 +467,7 @@ def login(conn):
 def refresh():
     conn = db()
     login(conn)
-    steps = (("package index", refresh_packages), ("r-ryantm results", refresh_worker_logs), ("open PRs", refresh_prs))
+    steps = (("package index", refresh_packages), ("master", refresh_master), ("r-ryantm results", refresh_worker_logs), ("open PRs", refresh_prs))
     for name, step in steps:
         t = time.time()
         print(f"refresh: {name}...", end=" ", flush=True)
@@ -443,7 +502,7 @@ def query_rows(conn, params):
         where.append("instr(maintainers, ?)")
         args.append(f" {(get_meta(conn, 'login') or '').lower()} ")
     if params.get("outdated"):
-        where.append("newest IS NOT NULL")
+        where.append("newest IS NOT NULL AND state != 'landed'")
     scope = " AND ".join(where)
     counts = dict(conn.execute(f"SELECT state, count(*) FROM row WHERE {scope} GROUP BY state", args).fetchall())
     if state := params.get("state"):
@@ -458,6 +517,7 @@ def query_rows(conn, params):
     ready = prepared()
     return {
         "login": get_meta(conn, "login"), "updated": int(get_meta(conn, "updated") or 0),
+        "has_master": bool(get_meta(conn, "master_rev")),
         "counts": counts, "rows": [{**dict(r), "prepared": ready.get(r["attr"])} for r in rows],
         "branches": [{**info, "key": key} for key, info in sorted(ready.items()) if info["branch"]],
     }
@@ -1298,7 +1358,7 @@ def bump(attr, tree):
 
     attempts = [["--use-update-script"] if old["updateScript"] else []]
     known = db().execute("SELECT newest FROM row WHERE attr = ?", (attr,)).fetchone()
-    if known and known[0]:  # the updater can miss a release that GitHub or Repology list
+    if known and known[0] and newer(known[0], old["version"]):  # the updater can miss a release that GitHub or Repology list
         attempts.append(["--version", known[0]])
     for extra in attempts:
         with tempfile.NamedTemporaryFile("r") as msg:
@@ -1308,7 +1368,7 @@ def bump(attr, tree):
         if newer(new["version"], old["version"]):
             break
     else:
-        raise RuntimeError(f"nix-update found nothing newer than {old['version']}")
+        raise RuntimeError(f"master already has {old['version']}, and nix-update found nothing newer")
 
     run("git", "add", "--all", cwd=tree)
     files = run("git", "diff", "--cached", "--name-only", "--diff-filter=d", cwd=tree, capture=True).splitlines()
