@@ -54,6 +54,18 @@ assert n.pr_attrs("foo.{a,b}: 1.0 -> 1.1") == ["foo.a", "foo.b"]
 assert n.pr_attrs("[Backport release-26.11] semgrep: 1.0 -> 1.1") == []
 assert n.pr_attrs("semgrep: fix build") == []
 
+for before, after in [
+    ("maintainers = with lib.maintainers; [ a ];", "maintainers = with lib.maintainers; [ a  me ];"),
+    ("maintainers = with lib.maintainers; [\n    a # x\n    b\n  ];", "maintainers = with lib.maintainers; [\n    a # x\n    b\n   me ];"),
+    ("maintainers = [ lib.maintainers.a ];", "maintainers = [ lib.maintainers.a  lib.maintainers.me ];"),
+    ("maintainers = with lib; [ maintainers.a ];", "maintainers = with lib; [ maintainers.a  maintainers.me ];"),
+    ("maintainers = with maintainers; [ ];", "maintainers = with maintainers; [  me ];"),
+    ("maintainers = [ ];", "maintainers = with lib.maintainers; [ me ];"),
+    ("maintainers = lib.teams.x.members;", None), ("maintainers = [ a ] ++ b;", None), ("license = [ a ];", None),
+]:
+    result = n.add_to_maintainers(f"{{\n  {before}\n}}\n", 2, "me")
+    assert result == (after and f"{{\n  {after}\n}}\n"), (before, result)
+
 S = lambda *a: n.decide_state(*a)[0]
 fail = ("1.1", "failed", "boom")
 assert S("1.0", "1.1", fail, None, False, True) == "failed"
@@ -281,6 +293,59 @@ with tempfile.TemporaryDirectory() as tmp:
             assert git("rev-parse", "HEAD") == head
     git("fsck", "--strict")
 
+    # Edits go into the chosen commit, by default not the one about maintainers.
+    git("commit", "-q", "--allow-empty", "-m", "hello: add me to maintainers")
+    n.format_files = lambda tree, names: None
+    ids = [c["id"] for c in n.commits(info)]
+    assert n.main_commit(n.commits(info)) == ids[-2] and n.maintainer_commit(n.commits(info)) == ids[-1]
+    opened = n.read_file(info, "pkgs/hello/default.nix")
+    saved = n.save_file("hello", {**opened, "text": "edited"})
+    assert [c["message"] for c in n.commits(info)][-2:] == ["last", "hello: add me to maintainers"]
+    assert git("show", "--format=%s", "--name-only", "HEAD~1").split() == ["last", "pkgs/hello/default.nix"]
+    assert git("show", "--format=", "--name-only", "HEAD") == "" and git("status", "--porcelain") == ""
+    first = n.commits(info)[0]["id"]
+    head = git("rev-parse", "HEAD")
+    try:
+        n.save_file("hello", {**saved, "text": "conflict", "into": first})
+        raise SystemExit("must report the conflict")
+    except RuntimeError as e:
+        assert "later commit" in str(e) and git("rev-parse", "HEAD") == head and git("status", "--porcelain") == ""
+        assert n.read_file(info, "pkgs/hello/default.nix") == saved
+
+    # Becoming a maintainer: a commit of its own, checks kept when the build is the same, and undo.
+    git("reset", "-q", "--hard", "HEAD~1")
+    file = tree / "pkgs/hello/default.nix"
+    file.write_text("{\n  maintainers = [ ];\n}\n")
+    git("commit", "-qam", "code")
+    info = {**n.load_record("hello"), "ok": True, "head": git("rev-parse", "HEAD").strip()}
+    n.save_record(info)
+    real_run, handles, builds = n.run, ["me-nix"], ["same"]
+    n.maintainers = lambda info: {"build": builds[0], "position": {"file": str(file), "line": 2},
+                                  "github": ["Me"] if "me-nix" in file.read_text() else []}
+    n.run = lambda *cmd, **kw: json.dumps(handles) if cmd[0] == "nix" else real_run(*cmd, **kw)
+    with n.db() as conn:
+        n.set_meta(conn, "login", "me")
+    n.maintain("hello", {"on": True})
+    now = n.load_record("hello")
+    assert n.commits(info)[-1]["message"] == "hello: add me-nix to maintainers" and "[ me-nix ]" in file.read_text()
+    assert now["ok"] and now["head"] == git("rev-parse", "HEAD").strip() and n.maintain("hello", {"on": True}) == {}
+    n.maintain("hello", {"on": False})
+    assert git("rev-parse", "HEAD").strip() == info["head"] == n.load_record("hello")["head"]
+    for broken in ("no entry", "not a plain list"):
+        if broken == "no entry":
+            handles = []
+        else:
+            handles = ["me-nix"]
+            file.write_text("{\n  maintainers = x;\n}\n")
+            git("commit", "-qam", "code")
+        head = git("rev-parse", "HEAD")
+        try:
+            n.maintain("hello", {"on": True})
+            raise SystemExit(f"must report: {broken}")
+        except RuntimeError as e:
+            assert broken in str(e) and git("rev-parse", "HEAD") == head and git("status", "--porcelain") == ""
+    n.run = real_run
+
     # A branch on top of an update: only its own commits, and no submission before the update is in master.
     git("update-ref", "refs/remotes/upstream/master", base)
     real_run, n.package_info = n.run, lambda tree, attr: {"version": "1.1"}
@@ -336,8 +401,11 @@ with tempfile.TemporaryDirectory() as tmp:
             return json.dumps(on_pr)
         if cmd[:3] == ("gh", "run", "list"):
             return json.dumps(runs)
+        if cmd[:2] == ("gh", "api"):
+            return json.dumps(github[cmd[2].partition("?")[0].rpartition("/")[2]]) if "zip" not in cmd[2] else github["zip"]
         if cmd[0] == "gh" or cmd[:2] == ("git", "push"):
-            return ran.append(cmd) or ""
+            ran.append((*cmd, kw["stdin"]) if "stdin" in kw else cmd)
+            return "https://github.com/me/x/actions/runs/5" if "workflow" in cmd else ""
         return True if cmd[:2] == ("git", "fetch") else real_run(*cmd, **kw)
 
     n.run = fake
@@ -363,7 +431,51 @@ with tempfile.TemporaryDirectory() as tmp:
     n.push(key, {"head": good["head"]})
     assert ran.pop() == ("git", "push", f"--force-with-lease=refs/heads/fix/hello:{update}", "origin", "HEAD:refs/heads/fix/hello")
     n.review(key, {})
-    assert ran.pop()[-8:] == ("-f", "pr=7", "-f", "on-success=nothing", "-f", "aarch64-linux=false", "-f", "x86_64-darwin=no")
+    assert ran.pop()[-10:] == ("-f", "pr=7", "-f", "on-success=nothing", "-f", "post-result=false",
+                               "-f", "aarch64-linux=false", "-f", "x86_64-darwin=no")
+
+    # Following the review: start macOS again while it got no machine, then post one full report.
+    job = lambda name, conclusion="success", runner="r", i=1: {"id": i, "name": name, "conclusion": conclusion, "runner_name": runner}
+    linux, report_job, no_mac = job("review (x86_64-linux)"), job("report"), job("review (aarch64-darwin)", "cancelled", "", 9)
+    report = f"## :white_check_mark: `nixpkgs-review` result\nCommit: [`{update}`](l)"
+    github = {"5": {"status": "in_progress", "run_attempt": 1}, "jobs": {"jobs": [linux, no_mac, report_job]}, "zip": report,
+              "artifacts": {"artifacts": [{"id": 1, "name": "report.md", "created_at": "1"}, {"id": 2, "name": "reports.json", "created_at": "2"}]}}
+    now = lambda: (n.follow_reviews(), n.load_review(key))[1]
+    assert now()["state"] == "running" and ran == []
+    github["5"]["status"] = "completed"
+    state = now()
+    assert (state["state"], state["try"], state["waiting_for"]) == ("waiting", 2, "aarch64-darwin")
+    assert ran.pop() == ("gh", "run", "rerun", "-R", "me/nixpkgs-review-gha", "--job", 9) and ran == []
+    assert now() == state and ran == []  # GitHub still shows the previous attempt
+    try:
+        n.review(key, {})
+        raise SystemExit("must not start a second review")
+    except RuntimeError:
+        assert ran == []
+    github["5"]["run_attempt"], github["jobs"]["jobs"][1] = 2, job("review (aarch64-darwin)")
+    assert now()["state"] == "posted" and len(ran) == 1 and ran.pop()[-2:] == ("-", report)
+    assert now()["state"] == "posted" and ran == []  # once
+    waiting = {**state, "try": 2}
+    for change, jobs, pr_change, expected in [
+        ({"try": n.REVIEW_TRIES}, [linux, no_mac, report_job], {}, "posted"),  # give up waiting, say what is missing
+        ({}, [linux, no_mac, job("report", "skipped")], {}, "stopped"),  # cancelled by hand
+        ({}, [linux, job("review (aarch64-darwin)", "failure"), report_job], {}, "posted"),  # it ran, so no retry
+        ({}, [linux, report_job], {"headRefOid": "2" * 40}, "outdated"),
+        ({}, [linux, report_job], {"state": "MERGED"}, "outdated"),
+        ({"started": 0}, [linux, no_mac, report_job], {}, "stopped"),
+    ]:
+        before_pr = dict(on_pr)
+        on_pr.update(pr_change)
+        github["jobs"]["jobs"], github["5"]["run_attempt"] = jobs, 99
+        n.save_review(key, {**waiting, **change})
+        assert now()["state"] == expected, (expected, now())
+        assert [c[:3] for c in ran] == ([("gh", "pr", "comment")] if expected == "posted" else []), ran
+        ran.clear()
+        on_pr.update(before_pr)
+    n.save_review(key, waiting)
+    n.push(key, {"head": good["head"]})  # new commits: the old review no longer matters
+    assert n.load_review(key)["state"] == "outdated" and [c[:3] for c in ran][1:] == [("gh", "run", "cancel")]
+    ran.clear()
     runs.append({"displayTitle": "review #7 (--tests)", "status": "in_progress", "url": "r"})
     try:
         n.review(key, {})

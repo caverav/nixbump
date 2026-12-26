@@ -53,6 +53,8 @@ WORKTREES = pathlib.Path(os.environ.get("NIXBUMP_WORKTREES", HOME / "prs/worktre
 CACHE = pathlib.Path(os.environ.get("NIXBUMP_CACHE", HOME / ".cache/nixbump"))
 PREPARED = CACHE / "prepared"
 JOBS = CACHE / "jobs"
+REVIEWS = CACHE / "reviews"
+REVIEW_TRIES = 8  # each one waits up to 15 minutes for a macOS machine
 
 ACCESS_TEAM = os.environ.get("NIXBUMP_ACCESS_TEAM", "")
 ACCESS_AUD = os.environ.get("NIXBUMP_ACCESS_AUD", "")
@@ -520,6 +522,7 @@ def discard(attr, _):
         if not attr.startswith(BRANCH) and (tree := tree_path(attr)).exists():  # your own worktree stays
             run("git", "worktree", "remove", "--force", tree, cwd=NIXPKGS)
         record_path(attr).unlink(missing_ok=True)
+        (REVIEWS / f"{attr}.json").unlink(missing_ok=True)
         (JOBS / f"{attr}.log").unlink(missing_ok=True)
 
 
@@ -620,6 +623,100 @@ def reword(attr, data):
         return {}
 
 
+MAINTAINER_TITLE = re.compile(r"[^:]+: add \S+ (to maintainers|as (a )?maintainer)")
+MAINTAINERS = """p: {
+  build = p.drvPath;
+  github = map (m: m.github or "") (p.meta.maintainers or [ ]);
+  position = p.meta.maintainersPosition or null;
+}"""
+
+
+def maintainer_commit(existing):
+    return next((c["id"] for c in existing if MAINTAINER_TITLE.fullmatch(c["message"].splitlines()[0])), None)
+
+
+def main_commit(existing):
+    """Where edits belong unless you say otherwise: the last commit that is not only about maintainers."""
+    others = [c["id"] for c in existing if c["id"] != maintainer_commit(existing)]
+    return (others or [existing[-1]["id"]])[-1]
+
+
+def add_to_maintainers(text, line, handle):
+    """Add a handle to the list that starts on this line, or return None if it is not a plain list."""
+    start = sum(len(part) for part in text.splitlines(True)[: line - 1])
+    m = re.compile(r"( *)maintainers = (?:with ([\w.]+);\s*)?\[([^\[\]()]*)\];").match(text, start)
+    if not m:
+        return None
+    names = re.sub(r"#.*", "", m[3]).split()
+    if m[2]:
+        item = f"maintainers.{handle}" if m[2] == "lib" else handle
+    elif names:
+        item = names[-1].rpartition(".")[0] + "." * ("." in names[-1]) + handle
+    else:
+        return text[: m.end(1)] + f"maintainers = with lib.maintainers; [ {handle} ];" + text[m.end():]
+    return f"{text[: m.end(3)]} {item} {text[m.end(3):]}"
+
+
+def maintainers(info):
+    return json.loads(run("nix", "eval", "--json", *in_tree(info["tree"]), info["attr"], "--apply", MAINTAINERS, capture=True))
+
+
+def maintain(attr, data):
+    """Add you to the package's maintainers in a commit of its own, or drop that commit again."""
+    with JOB_LOCK:
+        info = load_for_edit(attr)
+        tree, existing = info["tree"], commits(info)
+        mine, head = maintainer_commit(existing), existing[-1]["id"]
+        if bool(data.get("on")) == bool(mine):
+            return {}
+        if run("git", "status", "--porcelain", cwd=tree, capture=True):
+            raise RuntimeError(f"uncommitted changes in {tree}; commit them first")
+        before = maintainers(info)
+        try:
+            if mine:
+                run("git", "rebase", "--quiet", "--onto", f"{mine}~1", mine, cwd=tree, capture=True)
+            else:
+                add_me(info, before)
+            after = maintainers(info)
+        except (RuntimeError, subprocess.CalledProcessError):
+            run("git", "rebase", "--abort", cwd=tree, check=False)
+            run("git", "reset", "--quiet", "--hard", head, cwd=tree)
+            raise
+        if after["build"] != before["build"]:
+            info.update(ok=False, built=False, edited=True)
+        elif info.get("head") == head:  # the same build, so passed checks still count
+            info["head"] = run("git", "rev-parse", "HEAD", cwd=tree, capture=True)
+        save_record(info)
+        return {}
+
+
+def add_me(info, before):
+    tree, user = info["tree"], login(db())
+    if user.lower() in [name.lower() for name in before["github"]]:
+        raise RuntimeError("you maintain this package already")
+    find = f"all: builtins.filter (h: (all.${{h}}.github or \"\") == {json.dumps(user)}) (builtins.attrNames all)"
+    handles = json.loads(run("nix", "eval", "--json", *in_tree(tree), "lib.maintainers", "--apply", find, capture=True))
+    if not handles:
+        raise RuntimeError(
+            f"no entry with github = \"{user}\" in maintainers/maintainer-list.nix. nixpkgs wants that first, "
+            "in a commit of its own titled 'maintainers: add <handle>'. Add it in a terminal."
+        )
+    position, by_hand = before["position"], "Add yourself in the editor instead."
+    path = pathlib.Path(position["file"]) if position else None
+    if not path or not path.resolve().is_relative_to(pathlib.Path(tree).resolve()):
+        raise RuntimeError(f"could not find this package's list of maintainers. {by_hand}")
+    text = add_to_maintainers(path.read_text(), position["line"], handles[0])
+    if text is None:
+        raise RuntimeError(f"the maintainers in {path.relative_to(tree)} are not a plain list. {by_hand}")
+    path.write_text(text)
+    name = str(path.relative_to(tree))
+    format_files(tree, [name])
+    if user.lower() not in [n.lower() for n in maintainers(info)["github"]]:
+        raise RuntimeError(f"editing the list of maintainers did not work. {by_hand}")
+    run("git", "add", "--", name, cwd=tree)
+    run("git", "commit", "--quiet", "-m", f"{info['attr']}: add {handles[0]} to maintainers", cwd=tree, capture=True)
+
+
 def in_master(info):
     return run("git", "merge-base", "--is-ancestor", info["base"], "upstream/master", cwd=info["tree"], check=False)
 
@@ -651,7 +748,7 @@ def rebase(attr, _):
 
 
 def save_file(attr, data):
-    """Write one file, format it, and fold it into the update's last commit."""
+    """Write one file, format it, and fold it into one of the update's commits."""
     with JOB_LOCK:
         info, name, text = load_for_edit(attr), data.get("file"), data.get("text")
         before = read_file(info, name)
@@ -662,6 +759,12 @@ def save_file(attr, data):
         tree, text = info["tree"], text.replace("\r\n", "\n").rstrip("\n") + "\n"
         if text == before["text"]:
             return before  # nothing to save, so the passed checks still count
+        existing = commits(info)
+        into = data.get("into") or main_commit(existing)
+        if into not in [c["id"] for c in existing]:
+            raise RuntimeError("the commits changed since you opened them; copy your edit and open the update again")
+        if into != existing[-1]["id"] and run("git", "status", "--porcelain", cwd=tree, capture=True):
+            raise RuntimeError(f"uncommitted changes in {tree}; commit them first")
         path = pathlib.Path(tree, name)
         path.write_text(text)
         try:
@@ -672,7 +775,16 @@ def save_file(attr, data):
         if path.read_bytes().decode() == before["text"]:
             return before  # the formatter undid the edit
         run("git", "add", "--", name, cwd=tree)
-        run("git", "commit", "--amend", "--no-edit", "--quiet", cwd=tree, capture=True)
+        if into == existing[-1]["id"]:
+            run("git", "commit", "--amend", "--no-edit", "--quiet", cwd=tree, capture=True)
+        else:
+            run("git", "commit", "--quiet", f"--fixup={into}", cwd=tree, capture=True)
+            try:
+                run("git", "-c", "sequence.editor=:", "rebase", "--quiet", "-i", "--autosquash", info["base"], cwd=tree, capture=True)
+            except subprocess.CalledProcessError:
+                run("git", "rebase", "--abort", cwd=tree, check=False)
+                run("git", "reset", "--quiet", "--hard", existing[-1]["id"], cwd=tree)
+                raise RuntimeError("Not saved: a later commit changes the same lines. Add the edit to that commit.") from None
         info.update(ok=False, built=False, edited=True)
         save_record(info)
         return read_file(info, name)
@@ -727,16 +839,88 @@ def push(attr, data):
             raise RuntimeError("someone else pushed to this PR. Get their commits in a terminal first; nothing was pushed")
         branch = f"refs/heads/{branch_name(info)}"
         run("git", "push", f"--force-with-lease={branch}:{pr['head']}", "origin", f"HEAD:{branch}", cwd=tree, capture=True)
+        if review_active(attr):  # it is about the old commits
+            old = load_review(attr)
+            save_review(attr, {**old, "state": "outdated"})
+            run("gh", "run", "cancel", old["run"], "-R", f"{login(db())}/nixpkgs-review-gha", check=False)
         return {"note": "Pushed. Run the review again to get a report for the new commits."}
 
 
 def review(attr, _):
     with JOB_LOCK:
         info = load_for_edit(attr)
-        if (pr := require_open(info))["running"]:
-            raise RuntimeError(f"a review of this PR is running already: {pr['running']}")
-        run(*review_command(info), capture=True)
-        return {"note": "Review started. It comments on the PR when it is done."}
+        if (pr := require_open(info))["running"] or review_active(attr):
+            raise RuntimeError(f"a review of this PR is running already: {pr['running'] or load_review(attr)['url']}")
+        start_review(info)
+        return {"note": "Review started. nixbump comments on the PR when every platform is done."}
+
+
+# Reviews run without posting. GitHub often has no macOS machine and cancels that job after 15 minutes, so
+# nixbump starts it again until it gets one, and only then posts the report, once.
+
+
+def load_review(key):
+    path = REVIEWS / f"{key}.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def save_review(key, state):
+    # Not in the update's record, because a running check would overwrite it.
+    REVIEWS.mkdir(parents=True, exist_ok=True)
+    (REVIEWS / f"{key}.json").write_text(json.dumps(state, indent=2))
+
+
+def review_active(key):
+    return (load_review(key) or {}).get("state") in ("running", "waiting")
+
+
+def start_review(info):
+    out = run(*review_command(info), capture=True)
+    found = re.search(r"https://\S+/actions/runs/(\d+)", out)
+    if not found:
+        raise RuntimeError("the review started, but gh did not say which run it is. A newer gh does")
+    save_review(info.get("key", info["attr"]), {
+        "run": found[1], "url": found[0], "pr": pr_number(info), "state": "running", "try": 1, "started": int(time.time()),
+    })
+
+
+def follow_review(key, state):
+    repo = f"{login(db())}/nixpkgs-review-gha"
+    api = f"repos/{repo}/actions/runs/{state['run']}"
+
+    def get(path):
+        return json.loads(run("gh", "api", path, capture=True))
+
+    if time.time() - state["started"] > 86400:
+        return save_review(key, {**state, "state": "stopped"})
+    current = get(api)
+    if current["status"] != "completed" or current["run_attempt"] < state["try"]:
+        return
+    jobs = get(f"{api}/jobs?filter=latest&per_page=100")["jobs"]
+    if not any(j["name"] == "report" and j["conclusion"] == "success" for j in jobs):
+        return save_review(key, {**state, "state": "stopped"})  # cancelled by hand, or broken
+    # No runner: the job never started. A job that ran and failed is not started again.
+    missing = [j for j in jobs if j["name"].startswith("review (") and j["conclusion"] == "cancelled" and not j["runner_name"]]
+    if missing and state["try"] < REVIEW_TRIES:
+        run("gh", "run", "rerun", "-R", repo, "--job", missing[0]["id"], capture=True)
+        waiting_for = re.sub(r"review \((.*)\)", r"\1", missing[0]["name"])
+        return save_review(key, {**state, "state": "waiting", "try": state["try"] + 1, "waiting_for": waiting_for})
+    reports = [a for a in get(f"{api}/artifacts?per_page=100")["artifacts"] if a["name"] == "report.md"]
+    report = run("gh", "api", f"repos/{repo}/actions/artifacts/{max(reports, key=lambda a: a['created_at'])['id']}/zip", capture=True)
+    pr = json.loads(run("gh", "pr", "view", state["pr"], "-R", "NixOS/nixpkgs", "--json", "state,headRefOid", capture=True))
+    if pr["state"] != "OPEN" or pr["headRefOid"] not in report:
+        return save_review(key, {**state, "state": "outdated"})
+    run("gh", "pr", "comment", state["pr"], "-R", "NixOS/nixpkgs", "--body-file", "-", capture=True, stdin=report)
+    save_review(key, {**state, "state": "posted"})
+
+
+def follow_reviews():
+    for path in REVIEWS.glob("*.json"):
+        if review_active(path.stem):
+            try:
+                follow_review(path.stem, load_review(path.stem))
+            except Exception:
+                traceback.print_exc()  # GitHub is unreachable or not ready; try again in a minute
 
 
 def submit_from_dashboard(attr, data):
@@ -782,6 +966,7 @@ def update_view(attr):
         return view
     info = view["record"] = load_record(attr)
     if info.get("pr_url"):
+        view["review"] = load_review(attr)
         try:
             view["pr"] = pr_status(info)
         except subprocess.CalledProcessError as e:
@@ -797,6 +982,10 @@ def update_view(attr):
         )[:300_000]
         view["files"] = editable(info)
         view["commits"] = commits(info)
+        view["into"] = main_commit(view["commits"])
+        row = db().execute("SELECT maintainers FROM row WHERE attr = ?", (info["attr"],)).fetchone()
+        if f" {login(db()).lower()} " not in ((row and row[0]) or ""):
+            view["maintain"] = bool(maintainer_commit(view["commits"]))
         view["branch"] = f"{login(db())}:{branch_name(info)}"
         view["confirm"] = confirm_word(info)
         if info.get("branch") and not info.get("pr_url") and not in_master(info):
@@ -862,6 +1051,7 @@ ACTIONS = {
     "/api/reword": reword,
     "/api/rebase": rebase,
     "/api/push": push,
+    "/api/maintain": maintain,
     "/api/review": review,
     "/api/submit": submit_from_dashboard,
 }
@@ -961,7 +1151,13 @@ def serve(port):
                 age = 0
             time.sleep(REFRESH_EVERY - age)
 
+    def watch_reviews():
+        while True:
+            follow_reviews()
+            time.sleep(60)
+
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=watch_reviews, daemon=True).start()
     threading.Thread(target=keep_fresh, daemon=True).start()
     print(f"dashboard: http://127.0.0.1:{port}", flush=True)
     try:
@@ -1252,7 +1448,7 @@ def review_command(info):
     # on-success=nothing: marking ready, approving and merging stay manual, as the policy requires
     command = [
         "gh", "workflow", "run", "review.yml", "-R", f"{login(db())}/nixpkgs-review-gha",
-        "-f", f"pr={pr_number(info)}", "-f", "on-success=nothing",
+        "-f", f"pr={pr_number(info)}", "-f", "on-success=nothing", "-f", "post-result=false",
     ]
     # Platforms the package does not support would only wait for a machine and spoil the report.
     systems = info.get("systems") or package_info(info["tree"], info["attr"])["systems"]
@@ -1273,7 +1469,12 @@ def open_draft_pr(info, body):
     ).splitlines()[-1]
     info.update(pr_url=url, review_url=f"https://github.com/{user}/nixpkgs-review-gha/actions")
     save_record(info)
-    return run(*review_command(info), check=False)
+    try:
+        start_review(info)
+        return True
+    except (RuntimeError, subprocess.CalledProcessError) as e:
+        print(describe(e), file=sys.stderr)
+        return False
 
 
 def submit(attr):
@@ -1299,7 +1500,7 @@ def submit(attr):
     started = open_draft_pr(info, body)
     print(f"\nDraft PR: {info['pr_url']}")
     if started:
-        print(f"Review:   {info['review_url']}")
+        print(f"Review:   {info['review_url']}. The dashboard posts the report, so keep `nixbump.py serve` running.")
     else:
         print(f"Review did not start. Enable the workflow at {info['review_url']}, then run: {shlex.join(review_command(info))}")
     print("After you read the results, mark the PR ready on GitHub.")

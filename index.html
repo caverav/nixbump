@@ -127,12 +127,13 @@
   <section id="uEditBox"><details id="uEdit"><summary>Edit</summary>
     <div class="actions" style="margin: 10px 0 8px">
       <select id="uFile" aria-label="File"></select>
+      <label id="uIntoLabel">Add to <select id="uInto"></select></label>
       <button id="uSave">Save</button>
       <button id="uSaveTest" class="primary">Save and test</button>
       <span id="uSaved" role="status"></span>
     </div>
     <textarea id="uText" aria-label="File content" rows="24" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
-    <p>Saving formats the file and adds it to the last commit. Commit messages are further down, under Changes.</p>
+    <p>Saving formats the file and adds it to the commit. Commit messages are further down, under Changes.</p>
   </details></section>
   <section id="uTryBox">
     <h3>Try it</h3>
@@ -140,7 +141,10 @@
     <form id="uTry"><input id="uCommand" aria-label="Command" autocomplete="off" spellcheck="false"><button>Run</button></form>
     <pre id="uOutput" hidden></pre>
   </section>
-  <section id="uDiffBox"><h3>Changes</h3><p id="uLinks"></p><div id="uCommits"></div><pre id="uDiff"></pre></section>
+  <section id="uDiffBox"><h3>Changes</h3><p id="uLinks"></p>
+    <p id="uMaintainBox"><label><input type="checkbox" id="uMaintain"> Add me as maintainer, in a separate commit</label>
+      <span class="sub">You would be asked to review changes and keep it working. <a href="https://github.com/NixOS/nixpkgs/blob/master/maintainers/README.md" target="_blank" rel="noreferrer">What maintainers do</a></span></p>
+    <div id="uCommits"></div><pre id="uDiff"></pre></section>
   <section id="uPr">
     <h3>Pull request preview</h3>
     <p id="uTarget"></p>
@@ -327,7 +331,9 @@ function renderUpdate(u) {
   $("uChecks").replaceChildren(...(rec && !running ? [
     rec.pr_url ? el("li", {}, link(rec.pr_url, rec.pr_url.replace("https://github.com/", "")), " ", link(rec.review_url, "Review runs")) : null,
     pr?.error ? el("li", {}, `Could not read the PR from GitHub: ${pr.error}`) : null,
-    pr?.running ? el("li", {}, "A review is ", link(pr.running, "running now")) : null,
+    u.review?.state === "waiting" ? el("li", {}, link(u.review.url, "Review"), `: GitHub had no machine for ${u.review.waiting_for}, trying again (${u.review.try} of 8)`)
+      : u.review?.state === "running" || pr?.running ? el("li", {}, link(u.review?.url || pr.running, "Review"), " is running")
+      : u.review?.state === "stopped" ? el("li", {}, link(u.review.url, "Review"), " stopped before it was done") : null,
     pr?.report ? el("li", {}, pr.report.ok ? "✓ " : "✗ ", link(pr.report.url, "Last review report"),
       `: ${pr.report.ok ? "all good" : "has failed or missing platforms"}${pr.report.current ? "" : ", but it is about older commits"}`) : null,
     rec.edited ? null : el("li", {}, rec.built ? "✓ Package builds" : "✗ Package does not build"),
@@ -339,7 +345,8 @@ function renderUpdate(u) {
   const act = canAct && !running && !["MERGED", "CLOSED"].includes(pr?.state) && (u.has_tree || !rec?.pr_url);
   $("uPush").hidden = !act || !u.unpushed || !rec.ok || u.changed;
   $("uReview").hidden = !act || pr?.state !== "OPEN";
-  $("uReview").disabled = !!pr?.running;
+  const reviewing = !!pr?.running || ["running", "waiting"].includes(u.review?.state);
+  $("uReview").disabled = reviewing;
   $("uRun").hidden = !act || (!rec && u.has_tree);
   $("uRun").textContent = rec ? "Test again" : "Prepare update";
   $("uRun").className = rec?.ok && !u.changed && !rec.edited ? "" : "primary";
@@ -364,6 +371,12 @@ function renderUpdate(u) {
     if (newResult) $("uEdit").open = !rec.ok;
     if ($("uFile").textContent !== u.files.join("")) $("uFile").replaceChildren(...u.files.map(f => el("option", {}, f)));
     if (editing) $("uFile").value = editing.file;
+    const ids = u.commits.map(c => c.id).join();
+    $("uIntoLabel").hidden = u.commits.length < 2;
+    if ($("uInto").dataset.ids !== ids) {
+      $("uInto").dataset.ids = ids;
+      $("uInto").replaceChildren(...u.commits.map(c => el("option", {value: c.id, selected: c.id === u.into}, c.message.split("\n")[0])));
+    }
     if (newResult && !unsaved()) openFile(editing?.file || u.files[0]);
   }
 
@@ -373,6 +386,8 @@ function renderUpdate(u) {
   $("uDiffBox").hidden = !u.diff;
   if (u.diff) {
     renderCommits(u.commits, act);
+    $("uMaintainBox").hidden = u.maintain === undefined || !act;
+    $("uMaintain").checked = !!u.maintain;
     $("uLinks").replaceChildren(...[link(rec.changelog, "Changelog"), link(rec.diff_url, "Upstream changes")].filter(Boolean));
     $("uDiff").replaceChildren(...u.diff.split("\n").map(line => el("span", {className:
       /^(\+\+\+|---|diff |index )/.test(line) ? "hunk" : line[0] === "+" ? "add" : line[0] === "-" ? "del" : line.startsWith("@@") ? "hunk" : ""}, line + "\n")));
@@ -388,6 +403,7 @@ function renderUpdate(u) {
     previewBody();
   }
   if (running) poll = setTimeout(refreshUpdate, 2000);
+  else if (reviewing) poll = setTimeout(refreshUpdate, 60000);
 }
 
 const unsaved = () => editing && $("uText").value !== editing.text;
@@ -429,7 +445,7 @@ async function save(button) {
   if (rewording()) { fail(new Error("Save or undo your commit message edit first.")); return false; }
   $("uSaved").textContent = "Saving...";
   let ok = false;
-  await act(button, "/api/save", {...editing, text: $("uText").value}, f => { ok = true; showFile(f); });
+  await act(button, "/api/save", {...editing, text: $("uText").value, into: $("uInto").value}, f => { ok = true; showFile(f); });
   $("uSaved").textContent = ok ? "Saved" : "Not saved";
   const at = !ok && $("uError").textContent.match(/\.nix:(\d+):/);
   if (at) {  // select the line with the syntax error
@@ -476,6 +492,12 @@ function needsSave() {
 $("uFile").onchange = e => { if (!unsaved() || confirm("Drop your unsaved edit?")) { $("uSaved").textContent = ""; openFile(e.target.value); } else e.target.value = editing.file; };
 $("uText").oninput = () => { $("uSaved").textContent = unsaved() ? "Not saved" : ""; };
 $("uText").onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); save($("uSave")); } };
+$("uMaintain").onchange = e => {
+  const on = e.target.checked;
+  if (needsSave()) { e.target.checked = !on; return; }
+  $("uStatus").textContent = on ? "Adding you as maintainer..." : "Removing that commit...";
+  act(e.target, "/api/maintain", {on}).then(() => { if (!$("uError").hidden) { e.target.checked = !on; $("uStatus").textContent = "Nothing was changed."; } });
+};
 $("uBody").oninput = showBodyState;
 $("uBodyReset").onclick = () => { $("uBody").value = generated.body; previewBody(); };
 $("uSave").onclick = e => save(e.target);

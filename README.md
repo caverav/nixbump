@@ -30,6 +30,10 @@ The estimate is the package's position in r-ryantm's real queue divided by its p
 
 After submitting, the dashboard still lets you edit, test and push to the PR, and run the review again. It shows whether the last review report was good and about the current commits. It never overwrites commits that someone else pushed to the PR.
 
+GitHub often has no macOS machine for a review and cancels that job after 15 minutes. While the dashboard is running, nixbump starts it again, up to 8 times, and then posts one comment with the full report.
+
+For a package you do not maintain, **Add me as maintainer** adds you to its list in a separate commit. You must be in nixpkgs' `maintainer-list.nix` already.
+
 Both ways need a person to confirm, because the [nixpkgs automation policy](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#automationai-policy) does not allow automated contributions without manual review. PRs always target `master`; retarget mass rebuilds to `staging` yourself.
 
 ## Your own branches
