@@ -203,11 +203,12 @@ function nextRun(r) {
 const updateButton = (r, label) => el("button", {onclick: () => openUpdate(r.attr)}, label);
 
 function pullRequest(r) {
-  if (r.pr) return [link(`https://github.com/NixOS/nixpkgs/pull/${r.pr}`, `#${r.pr}`),
+  const pr = r.pr ? [link(`https://github.com/NixOS/nixpkgs/pull/${r.pr}`, `#${r.pr}`),
     el("div", {className: "sub", title: r.pr_title},
-      `${r.pr_title.match(/(?:->|→) ([^\s;,]+)/)?.[1] || ""} by ${r.pr_author}${r.pr_draft ? ", draft" : ""}`)];
-  if (r.prepared?.pr_url) return [updateButton(r, "Submitted")];
-  if (r.prepared) return [updateButton(r, r.prepared.ok ? "Review update" : "Checks failed")];
+      `${r.pr_title.match(/(?:->|→) ([^\s;,]+)/)?.[1] || ""} by ${r.pr_author}${r.pr_draft ? ", draft" : ""}`)] : [];
+  // An update of yours always keeps its button, also when its PR is in the list.
+  if (r.prepared) return [...pr, updateButton(r, r.prepared.pr_url ? "Open update" : r.prepared.ok ? "Review update" : "Checks failed")];
+  if (r.pr) return pr;
   const removed = hasMaster && r.master === null;
   return r.newest && r.state !== "landed" && !removed ? [updateButton(r, "Update")] : [];
 }
