@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
+import latest
 import nixbump as n
 
 # Same order as Nix's builtins.compareVersions
@@ -23,6 +24,51 @@ for low, high in [("1.0", "1.1"), ("2.3", "2.3.1"), ("2.3pre1", "2.3"), ("2.3a",
                   ("202408131340", "20241225.1823")]:
     assert n.newer(high, low) and not n.newer(low, high), (low, high)
 assert not n.newer("1.0", "1.0")
+
+# Finding the newest version: where to ask, and how to read the answer.
+for attr, src, expected in [
+    ("a", ["https://github.com/O/r/archive/refs/tags/v1.0.tar.gz", "v1.0", "refs/tags/v1.0"], ("github", "o/r", "v1.0")),
+    ("a", ["https://github.com/O/r/releases/download/a%2F1.0/x.tgz", None, None], ("github", "o/r", "a/1.0")),
+    ("a", ["https://github.com/O/r/archive/refs/tags/v1.0.tar.gz", None, None], ("github", "o/r", "v1.0")),
+    ("a", ["mirror://pypi/r/Some_Pkg/Some_Pkg-1.0.tar.gz", None, None], ("pypi", "some-pkg", None)),
+    ("a", ["https://registry.npmjs.org/@x/y/-/y-1.0.tgz", None, None], ("npm", "@x/y", None)),
+    ("a", ["https://gitlab.com/api/v4/projects/g%2Fs%2Fp/repository/archive.tar.gz?sha=refs%2Ftags%2F1.0", "1.0", None], ("gitlab:gitlab.com", "g/s/p", "1.0")),
+    ("a", ["https://codeberg.org/o/r/archive/1.0.tar.gz", "1.0", None], ("gitea:codeberg.org", "o/r", "1.0")),
+    ("rubyPackages.x", ["", None, None], ("gem", "x", None)), ("a", [None, None, None], ("repology", "a", None)),
+]:
+    assert latest.source(attr, src) == expected, (src, latest.source(attr, src))
+assert latest.from_index("rPackages.a_b", "1", ["", None, None]) == ("cran", "a_b")
+assert latest.from_index("typstPackages.a-b_1_0_2", "1.0.2", [None] * 3) == ("typst", "a-b")
+assert latest.from_index("perlPackages.X", "1", ["mirror://cpan/authors/id/A/AB/A-B-0.03.tar.gz", None, None]) == ("cpan", "A-B")
+assert latest.from_index("a", "1", ["https://x", None, None]) is None
+for attr, version, tag, answer, expected in [
+    ("a", "1.0", "v1.0", {"releases": ["v1.2", "v1.10", "v2.0-rc1", "other-9.0"]}, "1.10"),
+    ("a", "1.0", "v1.0", {"releases": ["v1.0"], "tags": ["v1.5"]}, "1.0"),  # releases count more than tags,
+    ("a", "1.4", "v1.4", {"releases": ["v1.0"], "tags": ["v1.5"]}, "1.5"),  # unless nixpkgs is ahead of them
+    ("cli", "1.0", "cli-v1.0", {"releases": ["web-v3.0", "cli-v1.1"]}, "1.1"),
+    ("a_1_19", "1.19.2", "1.19.2", {"releases": ["1.22.3", "1.19.3"]}, "1.19.3"), ("a_1", "1.9", "1.9", {"releases": ["2.0"]}, "1.9"),
+    ("db_114", "11.4.14", "11.4.14", {"tags": ["13.1.2", "11.4.15"]}, "11.4.15"), ("base2", "2.6.2", "2.6.2", {"tags": ["3.0.1"]}, "2.6.2"),
+    ("x264", "1.0", "1.0", {"tags": ["2.0"]}, "2.0"), ("a", "0.22", "v0.22", {"tags": ["v0.22.0"]}, "0.22"),
+    ("a", "1.2.3", "A_1_2_3", {"tags": ["A_1_3_0"]}, "1.3.0"), ("a", "1.0", "1.0", {"tags": ["v1.1"]}, "1.1"),
+    ("a", "1.0", "1.0", {"tags": ["2024.01.01", "1.0"]}, "1.0"), ("a", "1.0", "f" * 40, {"tags": ["v1.1"]}, "1.1"),
+    ("lua5Packages.a", "3.1.0-1", "v3.1.0", {"tags": ["v3.1.0"]}, "3.1.0-1"), ("lua5Packages.a", "3.1.0-2", "v3.1.0", {"tags": ["v3.2.0"]}, "3.2.0-1"),
+    ("a", "1.0", "v1.0", {"tags": ["nightly"]}, None), ("a", "1.0", "v1.0", {}, None), ("a", "", "v", {"tags": ["v1"]}, None),
+    ("a", "0-unstable-2026-01-01", "f" * 40, {"head": "2026-02-01"}, "0-unstable-2026-02-01"),
+    ("a", "0-unstable-2026-01-01", "f" * 40, {"head": "2026-01-01"}, "0-unstable-2026-01-01"),
+    ("a", "1.0", None, {"versions": ["0.9", "1.1"]}, "1.1"), ("a", "20180711-git", None, {"versions": ["20190101-git"]}, "20190101-git"),
+]:
+    assert latest.pick(attr, version, tag, answer) == expected, (attr, version, answer, latest.pick(attr, version, tag, answer))
+page = {name: [{"repo": "nix_unstable", "srcname": f"attr{i}", "version": "1", "status": status}, {"repo": "x", "version": "2", "status": "newest"}]
+        for i, (name, status) in enumerate([("a", "outdated"), ("haskell:b", "rolling")])}
+latest.fetch, real_fetch = lambda url, **kw: json.dumps(page).encode(), latest.fetch
+assert latest.repology_page("a") == ({"attr0": {"versions": ["2"]}, "attr1": {"versions": ["2", "1"]}}, "haskell;")
+page = {"zz": page["a"]}
+assert latest.repology_page("zz")[1] == ""  # nothing after the last one
+latest.fetch = real_fetch
+known = lambda own, bot, run: n.newest_known("1.0", "1.1", own, bot, run)
+assert known(("1.1", "GitHub", "o/r"), "9.9", None) == ("1.1", "GitHub")  # the source beats a guess
+assert known(None, "1.2", None) == ("1.2", "r-ryantm") and known(None, "1.1", (None, "noop", "")) == ("1.1", "r-ryantm")
+assert known(None, None, (None, "failed", "")) == known(None, None, None) == (None, None)
 
 log = """attrpath: a
 The diff was empty after rewrites.
@@ -85,8 +131,8 @@ assert S("1.0", "1.2", missed, None, False, True, "1.1") == "missed"  # master i
 assert S("1.0", "1.2", fail, None, False, True, "1.1") == "waiting"  # the failure was about 1.1, which landed
 assert S("1.0", "1.1", fail, None, False, True, "1.0") == "failed"
 assert S("1.0", "1.1", missed, {"number": 1}, False, True, "1.1") == "pr"
-assert n.python_alias({"python3": "3.14.1", "python314Packages.x": "1", "python315Packages.x": "1", "y": "2"}) == {
-    "python3": "3.14.1", "python3Packages.x": "1", "python315Packages.x": "1", "y": "2"}
+assert n.python_alias({"python3": ["3.14.1"], "python314Packages.x": ["1"], "python315Packages.x": ["1"], "y": ["2"]}) == ({
+    "python3": ["3.14.1"], "python3Packages.x": ["1"], "python315Packages.x": ["1"], "y": ["2"]}, "python314Packages.")
 
 # Queue order: least recently started first; running and dequeued jobs do not count.
 with tempfile.TemporaryDirectory() as tmp:
@@ -195,6 +241,39 @@ with tempfile.TemporaryDirectory() as tmp:
     assert calls == []
     assert post(Origin=f"http://{local}") == post(site, Origin=f"https://{site}", **{jwt: good}) == 200
     assert calls == ["hello", "hello"]
+
+    # Email: once per new version of a package you maintain, and again later if sending fails.
+    conn = n.db()
+    with conn:
+        n.set_meta(conn, "login", "Me")
+        for attr, who, newest, state, file, bulk in [
+            ("a", " me ", "2", "waiting", "f:1", None), ("python3Packages.a", " me ", "2", "waiting", "f:1", None),
+            ("b", " you ", "2", "waiting", "g:1", None), ("c", " me ", "2", "landed", "h:1", None), ("d", " me ", None, "current", "i:1", None),
+            ("rPackages.e", " me ", "2", "untracked", "j:1", 1),
+        ]:
+            conn.execute("INSERT INTO row (attr, maintainers, version, newest, how, state, file, bulk) VALUES (?,?,'1',?,'GitHub',?,?,?)",
+                         (attr, who, newest, state, file, bulk))
+    mails, real_send = [], n.send_mail
+
+    def broken(*_):
+        raise OSError("no network")
+
+    n.notify(conn)
+    assert mails == []  # off unless configured
+    n.MAIL_TO, n.send_mail = "me@example.org", broken
+    n.notify(conn)
+    n.send_mail = lambda *mail: mails.append(mail)
+    n.notify(conn)
+    n.notify(conn)
+    assert len(mails) == 1 and mails[0][0] == "a 2 is out" and "a: 1 -> 2" in mails[0][1] and "#update=a" in mails[0][1], mails
+    with conn:
+        conn.execute("UPDATE row SET newest = '3' WHERE attr IN ('a', 'python3Packages.a')")
+    n.notify(conn)
+    assert mails[1][0] == "a 3 is out" and len(mails) == 2
+    with conn:
+        conn.execute("DELETE FROM row WHERE attr != 'hello'")
+        conn.execute("DELETE FROM meta WHERE key = 'login'")
+    n.MAIL_TO = ""
 
     # Submitting needs passed checks, the reviewed commit, and the typed version.
     sent = []

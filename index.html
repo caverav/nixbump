@@ -200,6 +200,18 @@ function nextRun(r) {
     el("div", {className: "sub"}, `#${r.pos.toLocaleString()} in queue`)];
 }
 
+function checkButton(r) {
+  const button = el("button", {onclick: async e => {
+    e.stopPropagation();
+    button.disabled = true;
+    button.textContent = "Checking...";
+    let text;
+    try { text = (await api("/api/latest", {attr: r.attr})).note; } catch (e) { text = e.message; }
+    await load();
+    $("updated").textContent = `${r.attr}: ${text}`;
+  }}, "Check now");
+  return button;
+}
 const updateButton = (r, label) => el("button", {onclick: () => openUpdate(r.attr)}, label);
 
 function pullRequest(r) {
@@ -210,6 +222,7 @@ function pullRequest(r) {
   if (r.prepared) return [...pr, updateButton(r, r.prepared.pr_url ? "Open update" : r.prepared.ok ? "Review update" : "Checks failed")];
   if (r.pr) return pr;
   const removed = hasMaster && r.master === null;
+  if (r.bulk) return [el("div", {className: "sub", title: "nixpkgs regenerates this whole set at once"}, "Updated as a set")];
   return r.newest && r.state !== "landed" && !removed ? [updateButton(r, "Update")] : [];
 }
 
@@ -222,7 +235,9 @@ function renderRow(r) {
     el("td", {className: "mono"}, r.version || "?"),
     el("td", {className: "mono" + (r.master && r.master !== r.version ? " new" : " same")},
       r.master || (hasMaster && r.version ? "removed" : "?")),
-    el("td", {className: "mono new"}, r.newest || ""),
+    el("td", {title: r.how ? `According to ${r.how}` : ""}, r.newest ? el("div", {className: "mono new"}, r.newest)
+      : r.latest ? el("div", {className: "mono same"}, `✓ ${r.latest}`) : el("div", {className: "sub"}, "unknown"),
+      !r.latest && canAct && r.master ? checkButton(r) : null),
     el("td", {}, el("div", {className: `state ${r.state}`}, STATES[r.state]),
       r.reason ? el("div", {className: "sub", title: r.reason}, r.reason) : null,
       r.state === "untracked" ? null : el("div", {className: "sub"}, ran)),
@@ -245,7 +260,7 @@ async function toggle(tr, name, r) {
     r.maintainers?.trim() ? el("p", {}, "Maintainers: " + r.maintainers.trim().split(" ").join(", ")) : null,
     el("p", {}, link(r.homepage, "Homepage"), link(r.changelog, "Changelog"), link(r.newest_url, "Releases"),
       file ? link(`https://github.com/NixOS/nixpkgs/blob/master/${file}`, "Nix source") : null),
-    r.newest || r.state === "pr" ? null : el("p", {}, updateButton(r, "Look for an update")),
+    el("p", {}, r.master && canAct ? checkButton(r) : null, " ", r.newest || r.bulk || r.state === "pr" ? null : updateButton(r, "Try to update anyway")),
     log)));
   if (r.state === "untracked") return;
   try {

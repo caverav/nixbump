@@ -14,7 +14,21 @@ The estimate is the package's position in r-ryantm's real queue divided by its p
 
 nixos-unstable lags behind `master`, where updates are merged. With a nixpkgs clone and Nix, the dashboard also shows the version in `master`, and marks updates that are merged already. This keeps a second worktree of about 450 MB in the cache, and takes about 10 seconds and 4 GB of memory at each refresh.
 
-"Newest" comes from the GitHub and Repology data r-ryantm uses, and is sometimes wrong.
+"Newest" comes from where nixpkgs gets the source: nixbump asks GitHub, PyPI, GitLab and others for about 30,000 projects once a day, spread over its hourly refreshes, and falls back to Repology and to what r-ryantm found. The first round takes some hours; `nixbump.py refresh --minutes 60` does it in one go. **Check now** asks about one package at once.
+
+## Email
+
+nixbump can email you when a package you maintain has a new version that nobody merged yet. It checks those at every refresh, so about once an hour, and tells you once per version.
+
+| Variable | |
+| --- | --- |
+| `NIXBUMP_MAIL_TO` | who gets the emails |
+| `NIXBUMP_SMTP_HOST` | for example `smtp.gmail.com:587`; STARTTLS is required |
+| `NIXBUMP_SMTP_USER` | login, also used as sender |
+| `NIXBUMP_SMTP_PASSWORD_FILE` | file with the password; for Google, an app password |
+| `NIXBUMP_URL` | address of your dashboard, for links |
+
+`./nixbump.py mail` sends a test.
 
 **Update** next to a package opens a panel that does the whole job: prepare the update and follow the log, run commands with the new package, edit the package when the build breaks, read the diff, preview the exact PR text, and submit it after you type the version to confirm. Edits are formatted and become part of the update's commit. Commit messages and the PR title and description can be edited too. One update runs at a time.
 

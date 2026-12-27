@@ -8,6 +8,7 @@
   nixbump.py check ATTR            re-test a worktree after you fixed it by hand
   nixbump.py submit ATTR           show you the diff, ask, open a draft PR, start nixpkgs-review-gha
   nixbump.py add WORKTREE          put a branch of your own in the dashboard, to test and submit it there
+  nixbump.py mail                  send a test email
 
 Submitting needs a person on purpose, at a terminal or in the dashboard. The nixpkgs
 automation policy forbids automated contributions without manual review:
@@ -19,6 +20,10 @@ NIXBUMP_WORKTREES, NIXBUMP_CACHE. To serve it on another host name than localhos
 Cloudflare Access in front and set NIXBUMP_ACCESS_TEAM (you.cloudflareaccess.com),
 NIXBUMP_ACCESS_AUD (the application's audience tag) and NIXBUMP_ACCESS_EMAILS (who may
 prepare and submit updates, separated by spaces).
+
+To get an email when a package you maintain has a new version: NIXBUMP_MAIL_TO,
+NIXBUMP_SMTP_HOST (smtp.example.org:587), NIXBUMP_SMTP_USER, NIXBUMP_SMTP_PASSWORD_FILE,
+and NIXBUMP_URL for the links to the dashboard. `nixbump.py mail` sends a test.
 """
 
 import argparse
@@ -34,7 +39,9 @@ import re
 import shlex
 import shutil
 import signal
+import smtplib
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -45,7 +52,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import latest
+from latest import newer
 
 HOME = pathlib.Path.home()
 NIXPKGS = pathlib.Path(os.environ.get("NIXBUMP_NIXPKGS", HOME / "nixpkgs/nixpkgs"))
@@ -59,6 +70,12 @@ REVIEW_TRIES = 8  # each one waits up to 15 minutes for a macOS machine
 ACCESS_TEAM = os.environ.get("NIXBUMP_ACCESS_TEAM", "")
 ACCESS_AUD = os.environ.get("NIXBUMP_ACCESS_AUD", "")
 ACCESS_EMAILS = os.environ.get("NIXBUMP_ACCESS_EMAILS", "").lower().split()
+
+MAIL_TO = os.environ.get("NIXBUMP_MAIL_TO", "")
+SMTP_HOST = os.environ.get("NIXBUMP_SMTP_HOST", "")
+SMTP_USER = os.environ.get("NIXBUMP_SMTP_USER", "")
+SMTP_PASSWORD_FILE = os.environ.get("NIXBUMP_SMTP_PASSWORD_FILE", "")
+DASHBOARD = os.environ.get("NIXBUMP_URL", "http://127.0.0.1:8377").rstrip("/")
 
 LOGS = "https://nixpkgs-update-logs.nixos.org"
 PACKAGES = "https://channels.nixos.org/nixos-unstable/packages.json.br"
@@ -74,8 +91,10 @@ CREATE TABLE IF NOT EXISTS pkg (attr TEXT PRIMARY KEY, pname TEXT, version TEXT,
 CREATE TABLE IF NOT EXISTS pr (number INTEGER PRIMARY KEY, title TEXT, author TEXT, draft INTEGER);
 CREATE TABLE IF NOT EXISTS run (attr TEXT PRIMARY KEY, day TEXT, new TEXT, outcome TEXT, reason TEXT);
 CREATE TABLE IF NOT EXISTS seen (file TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS master (attr TEXT PRIMARY KEY, version TEXT);
-CREATE TABLE IF NOT EXISTS row (attr TEXT PRIMARY KEY, version TEXT, master TEXT, maintainers TEXT, description TEXT,
+CREATE TABLE IF NOT EXISTS master (attr TEXT PRIMARY KEY, version TEXT, url TEXT, tag TEXT, rev TEXT);
+CREATE TABLE IF NOT EXISTS notified (attr TEXT, version TEXT, PRIMARY KEY (attr, version));
+CREATE TABLE IF NOT EXISTS upstream (site TEXT, project TEXT, answer TEXT, checked INTEGER, PRIMARY KEY (site, project));
+CREATE TABLE IF NOT EXISTS row (attr TEXT PRIMARY KEY, version TEXT, master TEXT, latest TEXT, how TEXT, bulk INTEGER, maintainers TEXT, description TEXT,
   homepage TEXT, changelog TEXT, file TEXT, newest TEXT, newest_url TEXT, state TEXT, reason TEXT,
   tried TEXT, last_run INTEGER, eta INTEGER, pos INTEGER,
   pr INTEGER, pr_title TEXT, pr_author TEXT, pr_draft INTEGER);
@@ -91,9 +110,9 @@ def db():
     conn = sqlite3.connect(CACHE / "cache.db", timeout=60)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
-    if conn.execute("PRAGMA user_version").fetchone()[0] < 1:  # `row` had no master column; it is rebuilt anyway
-        conn.executescript("DROP TABLE IF EXISTS row; PRAGMA user_version = 1;" + SCHEMA)
-        conn.execute("DELETE FROM meta WHERE key = 'updated'")
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 2:  # these tables got new columns; refresh fills them again
+        conn.executescript("DROP TABLE IF EXISTS row; DROP TABLE IF EXISTS master; PRAGMA user_version = 2;" + SCHEMA)
+        conn.execute("DELETE FROM meta WHERE key IN ('updated', 'master_rev')")
         conn.commit()
     conn.executescript(SCHEMA)
     return conn
@@ -114,22 +133,6 @@ def fetch(url, headers=None):
 
 
 # ---------------------------------------------------------------- pure logic
-
-
-def version_key(version):
-    """Sort key with the same order as Nix's builtins.compareVersions."""
-    special = {"pre": (0, 0), "": (1, 0)}
-    return [
-        # Nix parses numbers as 32-bit ints; longer ones compare as text
-        special.get(c) or ((3, int(c)) if c[0] in "0123456789" and int(c) < 2**31 else (2, c))
-        for c in re.findall(r"[0-9]+|[^0-9.\-]+", version)
-    ]
-
-
-def newer(a, b):
-    """True if version a is newer than version b."""
-    pairs = itertools.zip_longest(version_key(a), version_key(b), fillvalue=(1, 0))
-    return next((x > y for x, y in pairs if x != y), False)
 
 
 NOOP = re.compile(
@@ -309,14 +312,20 @@ def refresh_packages(conn):
         set_meta(conn, "etag", resp.headers.get("ETag") or "")
 
 
-# The walk of pkgs/top-level/packages-info.nix, which makes the channel's package index, for versions only.
+# The walk of pkgs/top-level/packages-info.nix, which makes the channel's package index, for versions and sources.
 MASTER_VERSIONS = """{ tree }:
 let
   pkgs = import (/. + tree) { config = import (/. + tree + "/pkgs/top-level/packages-config.nix"); };
   inherit (pkgs) lib;
+  text = x: if builtins.isString x then builtins.unsafeDiscardStringContext x else null;
+  source = src: if !(lib.isAttrs src) then [ ] else map text [
+    (src.url or (if src.urls or [ ] != [ ] then lib.head src.urls else null)) (src.tag or null) (src.rev or null)
+  ];
+  try = value: let result = builtins.tryEval (builtins.deepSeq value value); in if result.success then result.value else [ ];
   walk = path: value:
     if path == [ "AAAAAASomeThingsFailToEvaluate" ] || !(lib.isAttrs value) then [ ]
-    else if lib.isDerivation value then [ { name = lib.showAttrPath path; value = value.version or ""; } ]
+    else if lib.isDerivation value then
+      [ { name = lib.showAttrPath path; value = [ (value.version or "") ] ++ try (source (value.src or null)); } ]
     else if value.recurseForDerivations or false then
       lib.concatLists (lib.mapAttrsToList (name: walk (path ++ [ name ])) value)
     else [ ];
@@ -326,8 +335,8 @@ builtins.toJSON (lib.listToAttrs (walk [ ] (lib.recurseIntoAttrs pkgs)))"""
 
 def python_alias(versions):
     """r-ryantm and people say python3Packages, the index says python314Packages."""
-    prefix = "python" + "".join(versions["python3"].split(".")[:2]) + "Packages."
-    return {("python3Packages." + a[len(prefix):] if a.startswith(prefix) else a): v for a, v in versions.items()}
+    prefix = "python" + "".join(versions["python3"][0].split(".")[:2]) + "Packages."
+    return {("python3Packages." + a[len(prefix):] if a.startswith(prefix) else a): v for a, v in versions.items()}, prefix
 
 
 def refresh_master(conn):
@@ -344,7 +353,7 @@ def refresh_master(conn):
             run("git", "checkout", "--quiet", "--force", "--detach", rev, cwd=tree, capture=True)
         else:
             run("git", "worktree", "add", "--quiet", "--force", "--detach", tree, rev, cwd=NIXPKGS, capture=True)
-        versions = python_alias(json.loads(run(
+        versions, prefix = python_alias(json.loads(run(
             "nix-instantiate", *restricted(tree), "--eval", "--raw", "--argstr", "tree", tree, "--expr", MASTER_VERSIONS,
             capture=True,
         )))
@@ -352,8 +361,137 @@ def refresh_master(conn):
         return print(f"keeping the old versions of master: {describe(e)}", file=sys.stderr, flush=True)
     with conn:
         conn.execute("DELETE FROM master")
-        conn.executemany("INSERT INTO master VALUES (?, ?)", versions.items())
+        conn.executemany("INSERT INTO master VALUES (?,?,?,?,?)", ((a, *(v + [None] * 3)[:4]) for a, v in versions.items()))
         set_meta(conn, "master_rev", rev)
+        set_meta(conn, "python_prefix", prefix)
+
+
+def repology_name(conn, attr):
+    return attr.replace("python3Packages.", get_meta(conn, "python_prefix") or "python3Packages.")
+
+
+def where_to_ask(conn, m):
+    """The sites that can know the newest version of a row of `master`, best first: [(site, project, tag)]."""
+    src = (m["url"], m["tag"], m["rev"])
+    site, project, tag = latest.source(m["attr"], src)
+    if site == "repology":
+        project = repology_name(conn, project)
+    listed = latest.from_index(m["attr"], m["version"], src)
+    return ([(*listed, None)] if listed else []) + [(site, project, tag)]
+
+
+def save_answers(conn, site, answers):
+    now = int(time.time())
+    with conn:
+        conn.executemany("INSERT OR REPLACE INTO upstream VALUES (?,?,?,?)", ((site, p, json.dumps(a), now) for p, a in answers.items()))
+
+
+def refresh_upstream(conn, seconds=300):
+    """Ask upstream sites about projects not checked for a day, for a limited time. Takes a few hours to get around once."""
+    refresh_repology(conn, time.time() + seconds / 3)
+    stop, old = time.time() + seconds, time.time() - 86400
+    checked = {(r["site"], r["project"]): r["checked"] for r in conn.execute("SELECT site, project, checked FROM upstream")}
+    for site in filter(None, dict.fromkeys(latest.SETS.values())):
+        if int(get_meta(conn, f"index_{site}") or 0) < old:
+            try:
+                answers = latest.index(site)
+            except Exception as e:  # the old answers stay; other sites still get their turn
+                print(f"{site} index: {describe(e)}: {e}", file=sys.stderr, flush=True)
+                continue
+            save_answers(conn, site, answers)
+            checked.update({(site, p): time.time() for p in answers})
+            with conn:
+                set_meta(conn, f"index_{site}", int(time.time()))
+    mine = {r[0] for r in conn.execute("SELECT attr FROM pkg WHERE instr(maintainers, ?)", (f" {login(conn).lower()} ",))}
+    due = {}
+    for m in conn.execute("SELECT * FROM master"):
+        places = where_to_ask(conn, m)
+        if m["attr"] in mine:  # yours are checked at every refresh, so that you hear about new versions soon
+            if checked.get(places[-1][:2], 0) < time.time() - 1800:
+                due[places[-1][:2]] = (-1, 0)
+            continue
+        if len(places) == 2 and places[0][:2] in checked:
+            continue
+        place, bulk = places[-1][:2], m["attr"].partition(".")[0] in latest.SETS
+        if place[0] != "repology" and checked.get(place, 0) < old:
+            due[place] = min(due.get(place, (2, 0)), (int(bulk), checked.get(place, 0)))
+    due_order = {place: order[0] for place, order in due.items()}
+    due = sorted(due, key=due.get)  # what you can update comes first, then the longest unchecked
+    github = [p for site, p in due if site == "github"]
+    # one site after the other, so that a slow one does not hold up the rest
+    others = sorted((place for place in due if place[0] != "github"), key=lambda place: (due_order[place], place[0]))
+
+    tired = set()  # sites that asked us to slow down; they get a rest until the next refresh
+
+    def one(place):
+        return {place[1]: latest.ask(*place)}
+
+    def work(jobs, ask, workers):
+        with ThreadPoolExecutor(workers) as pool:
+            for start in range(0, len(jobs), workers * 4):
+                if time.time() > stop:
+                    return
+                part = [job for job in jobs[start: start + workers * 4] if job[0] not in tired]
+                for (site, _), future in [(job, pool.submit(ask, job[1] if site_is_batch(job) else job)) for job in part]:
+                    try:
+                        save_answers(conn, site, future.result())
+                    except Exception as e:
+                        if getattr(e, "code", None) == 429:
+                            tired.add(site)
+                        print(f"{site}: {type(e).__name__}: {str(e)[:150]}", file=sys.stderr, flush=True)
+
+    def site_is_batch(job):
+        return isinstance(job[1], list)
+
+    work([("github", github[i: i + 50]) for i in range(0, len(github), 50)], latest.ask_github, 4)
+    work(others, one, 6)
+
+
+def refresh_repology(conn, stop):
+    """Go through Repology's list of nixpkgs once a day, over several refreshes. It knows what no other site does."""
+    at = get_meta(conn, "repology_at") or ""
+    if not at and int(get_meta(conn, "repology_done") or 0) > time.time() - 86400:
+        return
+    try:
+        while time.time() < stop:
+            answers, at = latest.repology_page(at)
+            save_answers(conn, "repology", answers)
+            with conn:
+                set_meta(conn, "repology_at", at)
+                if not at:
+                    set_meta(conn, "repology_done", int(time.time()))
+            if not at:
+                return
+            time.sleep(1)  # they allow one request per second
+    except Exception as e:
+        print(f"repology: {type(e).__name__}: {str(e)[:150]}", file=sys.stderr, flush=True)
+
+
+NAMES = {"github": "GitHub", "pypi": "PyPI", "npm": "npm", "crates": "crates.io", "gnome": "GNOME", "gem": "RubyGems", "repology": "Repology",
+         "cran": "CRAN and Bioconductor", "hackage": "Hackage", "typst": "Typst", "cpan": "CPAN", "emacs": "MELPA and ELPA",
+         "quicklisp": "Quicklisp"}
+
+
+def look_up(conn, m, answers):
+    """(newest version, site, project) for a row of `master` from the saved answers, or None."""
+    for site, project, tag in [*where_to_ask(conn, m), ("repology", repology_name(conn, m["attr"]), None)]:
+        answer = answers.get((site, project))
+        if site == "cran" and not answer and ("cran", "ggplot2") in answers:
+            return m["version"], "CRAN, which removed it", project
+        if answer and (found := latest.pick(m["attr"], m["version"], tag, json.loads(answer))):
+            return found, NAMES.get(site) or site.partition(":")[2], project
+    return None
+
+
+def newest_known(version, master, own, candidate, run):
+    """Return (latest version or None if unknown, how we know). Our own answer wins: it knows the source nixpkgs uses."""
+    if own:
+        return own[0], own[1]
+    if candidate and newer(candidate, master or version):
+        return candidate, "r-ryantm"
+    if run and run[1] in ("noop", "success"):
+        return master or version, "r-ryantm"
+    return None, None
 
 
 def refresh_worker_logs(conn):
@@ -420,36 +558,54 @@ def rebuild(conn, state_db):
         for attr in pr_attrs(r["title"]):
             prs[attr] = r
     packages = {r["attr"]: dict(r) for r in conn.execute("SELECT * FROM pkg")}
-    masters = dict(conn.execute("SELECT attr, version FROM master").fetchall())
+    masters = {r["attr"]: r for r in conn.execute("SELECT * FROM master")}
+    answers = {(r["site"], r["project"]): r["answer"] for r in conn.execute("SELECT * FROM upstream")}
     for attr in order.keys() - packages.keys():  # queued by the bot, but not in the channel index
         packages[attr] = {"attr": attr, "version": ""}
     tracked = {(p.get("file"), p.get("pname")): a for a, p in packages.items() if a in log or a in order}
 
-    rows = []
+    rows, known = [], {}
     for attr, p in packages.items():
-        version = p["version"]
-        newest, url = candidates.get(attr, (None, None))
+        version, m = p["version"], masters.get(attr)
+        master = m and m["version"]
+        candidate, url = candidates.get(attr, (None, None))
+        own = look_up(conn, m, answers) if m else None
+        known[attr] = (*newest_known(version, master, own, candidate, runs.get(attr)), own, url)
+    better = {
+        (packages[a].get("file"), masters[a]["version"]): a for a, k in known.items()
+        if k[1] and k[1] not in ("Repology", "r-ryantm") and packages[a].get("file") and a in masters
+    }
+    for attr, p in packages.items():
+        version, m = p["version"], masters.get(attr)
+        master = m and m["version"]
+        newest, how, own, url = known[attr]
+        if how == "Repology" and (other := better.get((p.get("file"), master))):  # git knows more than git-doc
+            newest, how = known[other][0], f"{known[other][1]}, as {other}"
+        twin = tracked.get((p.get("file"), p.get("pname"))) if p.get("file") else None
+        if not newest and twin and known[twin][0] and masters.get(twin) and masters[twin]["version"] == master:
+            newest, how = known[twin][0], f"{known[twin][1]}, as {twin}"
+        found = newest
+        if own and own[1] == "GitHub":
+            url = f"https://github.com/{own[2]}/releases"
         if not newest or not newer(newest, version):
             newest = url = None
         pr = prs.get(attr)
         is_tracked = attr in log or attr in order
-        master = masters.get(attr)
         state, reason = decide_state(version, newest, runs.get(attr), pr, attr in running, is_tracked, master)
         if state == "landed":
             newest = newest or master
-        twin = tracked.get((p.get("file"), p.get("pname"))) if p.get("file") else None
         if state == "untracked" and twin:
             reason = f"Same package as {twin}"
         pos, eta = order.get(attr, (None, None))
         rows.append((
-            attr, version, master, p.get("maintainers"), p.get("description"), p.get("homepage"), p.get("changelog"),
+            attr, version, master, found, how, attr.partition(".")[0] in latest.SETS or None, p.get("maintainers"), p.get("description"), p.get("homepage"), p.get("changelog"),
             p.get("file"), newest, url, state, reason, (runs.get(attr) or [None])[0],
             log[attr][0] if attr in log else None, eta, pos,
             *((pr["number"], pr["title"], pr["author"], pr["draft"]) if pr else (None,) * 4),
         ))
     with conn:
         conn.execute("DELETE FROM row")
-        conn.executemany(f"INSERT INTO row VALUES ({','.join('?' * 20)})", rows)
+        conn.executemany(f"INSERT INTO row VALUES ({','.join('?' * 23)})", rows)
         set_meta(conn, "updated", int(time.time()))
 
 
@@ -464,10 +620,59 @@ def login(conn):
     return user
 
 
-def refresh():
+def send_mail(subject, text):
+    if not (MAIL_TO and SMTP_HOST and SMTP_USER and SMTP_PASSWORD_FILE):
+        raise RuntimeError("set NIXBUMP_MAIL_TO, NIXBUMP_SMTP_HOST, NIXBUMP_SMTP_USER and NIXBUMP_SMTP_PASSWORD_FILE first")
+    message = EmailMessage()
+    message["Subject"], message["From"], message["To"] = subject, f"nixbump <{SMTP_USER}>", MAIL_TO
+    message.set_content(text)
+    host, _, port = SMTP_HOST.partition(":")
+    with smtplib.SMTP(host, int(port or 587), timeout=60) as smtp:
+        smtp.starttls(context=ssl.create_default_context())
+        smtp.login(SMTP_USER, pathlib.Path(SMTP_PASSWORD_FILE).read_text().strip())
+        smtp.send_message(message)
+
+
+def new_versions(conn):
+    """Packages you maintain with a newer version that is not in master and that you were not told about."""
+    return conn.execute(
+        # one attribute per definition: semgrep, not also python3Packages.semgrep
+        """SELECT *, min(length(attr)) FROM row WHERE instr(maintainers, ?) AND newest IS NOT NULL AND state != 'landed'
+           AND bulk IS NULL AND NOT EXISTS (SELECT 1 FROM notified n WHERE n.attr = row.attr AND n.version = row.newest)
+           GROUP BY coalesce(file, attr) ORDER BY attr""", (f" {login(conn).lower()} ",)
+    ).fetchall()
+
+
+def describe_version(r):
+    lines = [f"{r['attr']}: {r['master'] or r['version']} -> {r['newest']}", f"  Found by: {r['how']}"]
+    if r["newest_url"]:
+        lines.append(f"  Releases: {r['newest_url']}")
+    if r["pr"]:
+        lines.append(f"  Open PR:  https://github.com/NixOS/nixpkgs/pull/{r['pr']} ({r['pr_title']}, by {r['pr_author']})")
+    if r["eta"]:
+        lines.append(f"  The bot tries it around {time.strftime('%b %d', time.localtime(r['eta']))}")
+    return "\n".join([*lines, f"  Update it: {DASHBOARD}/#update={urllib.parse.quote(r['attr'])}"])
+
+
+def notify(conn):
+    if not MAIL_TO or not (news := new_versions(conn)):
+        return
+    one = f"{news[0]['attr']} {news[0]['newest']} is out"
+    try:
+        send_mail(one if len(news) == 1 else f"New versions of {len(news)} packages you maintain", "\n\n".join(map(describe_version, news)))
+    except (OSError, RuntimeError, smtplib.SMTPException) as e:  # not marked as told, so the next refresh tries again
+        return print(f"mail: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr, flush=True)
+    with conn:
+        # every name of each package, or its twin would be announced next time
+        conn.execute("INSERT OR IGNORE INTO notified SELECT attr, newest FROM row WHERE newest IS NOT NULL AND state != 'landed'"
+                     " AND instr(maintainers, ?)", (f" {login(conn).lower()} ",))
+
+
+def refresh(**limits):
     conn = db()
     login(conn)
-    steps = (("package index", refresh_packages), ("master", refresh_master), ("r-ryantm results", refresh_worker_logs), ("open PRs", refresh_prs))
+    steps = (("package index", refresh_packages), ("master", refresh_master), ("r-ryantm results", refresh_worker_logs), ("open PRs", refresh_prs),
+             ("upstream versions", lambda conn: refresh_upstream(conn, **limits)))
     for name, step in steps:
         t = time.time()
         print(f"refresh: {name}...", end=" ", flush=True)
@@ -477,6 +682,7 @@ def refresh():
         path = pathlib.Path(tmp) / "state.db"
         path.write_bytes(fetch(f"{LOGS}/~supervisor/state.db").read())
         rebuild(conn, path)
+    notify(conn)
     print("refresh: done", flush=True)
 
 
@@ -502,7 +708,7 @@ def query_rows(conn, params):
         where.append("instr(maintainers, ?)")
         args.append(f" {(get_meta(conn, 'login') or '').lower()} ")
     if params.get("outdated"):
-        where.append("newest IS NOT NULL AND state != 'landed'")
+        where.append("newest IS NOT NULL AND state != 'landed' AND bulk IS NULL")
     scope = " AND ".join(where)
     counts = dict(conn.execute(f"SELECT state, count(*) FROM row WHERE {scope} GROUP BY state", args).fetchall())
     if state := params.get("state"):
@@ -564,6 +770,36 @@ def start_job(cmd, attr, data):
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
             )
         JOB = {"attr": attr, "cmd": cmd, "proc": proc, "started": int(time.time()), "cancelled": False}
+
+
+def check_latest(attr, _):
+    """Look for the newest version of one package right now."""
+    conn = db()
+    m = conn.execute("SELECT * FROM master WHERE attr = ?", (attr,)).fetchone()
+    if not m:
+        raise RuntimeError("this needs a nixpkgs clone and a package that is still in master")
+    found = None
+    for site, project, tag in dict.fromkeys([where_to_ask(conn, m)[-1], ("repology", repology_name(conn, attr), None)]):
+        try:
+            answer = latest.ask_github([project])[project] if site == "github" else latest.ask(site, project)
+        except (OSError, RuntimeError) as e:
+            raise RuntimeError(f"{NAMES.get(site, site)} did not answer: {str(e)[:200]}") from None
+        save_answers(conn, site, {project: answer})
+        if version := latest.pick(attr, m["version"], tag, answer):
+            found = version, NAMES.get(site) or site.partition(":")[2]
+            break
+    if not found:
+        return {"note": "Could not find out: neither the source of this package nor Repology lists its versions."}
+    row = conn.execute("SELECT * FROM row WHERE attr = ?", (attr,)).fetchone()
+    last = conn.execute("SELECT new, outcome, reason FROM run WHERE attr = ?", (attr,)).fetchone()
+    newest = found[0] if newer(found[0], row["version"]) else None
+    state, reason = decide_state(
+        row["version"], newest, last and tuple(last), row["pr"], row["state"] == "running", row["state"] != "untracked", m["version"]
+    )
+    with conn:
+        conn.execute("UPDATE row SET latest = ?, how = ?, newest = ?, state = ?, reason = ? WHERE attr = ?",
+                     (*found, newest, state, reason if state != "untracked" else row["reason"], attr))
+    return {"note": f"{found[1]}: " + (f"{found[0]} is newer" if newer(found[0], m["version"]) else f"{found[0]} is the latest")}
 
 
 def cancel_job(attr, _):
@@ -1104,6 +1340,7 @@ def access_email(token):
 ACTIONS = {
     "/api/prepare": lambda attr, data: start_job("prepare", attr, data),
     "/api/check": lambda attr, data: start_job("check", attr, data),
+    "/api/latest": check_latest,
     "/api/cancel": cancel_job,
     "/api/discard": discard,
     "/api/try": try_command,
@@ -1359,7 +1596,7 @@ def bump(attr, tree):
     attempts = [["--use-update-script"] if old["updateScript"] else []]
     known = db().execute("SELECT newest FROM row WHERE attr = ?", (attr,)).fetchone()
     if known and known[0] and newer(known[0], old["version"]):  # the updater can miss a release that GitHub or Repology list
-        attempts.append(["--version", known[0]])
+        attempts.append(["--version", "branch" if latest.SNAPSHOT.fullmatch(known[0]) else known[0]])
     for extra in attempts:
         with tempfile.NamedTemporaryFile("r") as msg:
             run("nix", "run", "nixpkgs#nix-update", "--", attr, "--write-commit-message", msg.name, *extra, cwd=tree)
@@ -1590,7 +1827,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve").add_argument("--port", type=int, default=8377)
-    sub.add_parser("refresh")
+    sub.add_parser("refresh").add_argument("--minutes", type=int, default=5, help="how long to ask upstream sites (default: 5)")
     for name, nargs in (("prepare", "*"), ("check", 1)):
         p = sub.add_parser(name)
         p.add_argument("attr", nargs=nargs)
@@ -1598,12 +1835,13 @@ def main():
         p.add_argument("--no-smoke", action="store_true", help="skip the version check; the PR will not claim it")
     sub.add_parser("submit").add_argument("attr")
     sub.add_parser("add").add_argument("worktree")
+    sub.add_parser("mail")
     args = parser.parse_args()
     os.environ.setdefault("NIXPKGS_ALLOW_UNFREE", "1")  # you chose the package; for nix-update
     if args.cmd == "serve":
         serve(args.port)
     elif args.cmd == "refresh":
-        refresh()
+        refresh(seconds=args.minutes * 60)
     elif args.cmd == "prepare":
         prepare_many(args.attr, args.version_cmd, not args.no_smoke)
     try:
@@ -1613,6 +1851,9 @@ def main():
             submit(args.attr)
         elif args.cmd == "add":
             add(args.worktree)
+        elif args.cmd == "mail":
+            send_mail("nixbump can send you email", f"You will hear about new versions of packages you maintain.\n\n{DASHBOARD}")
+            print(f"sent to {MAIL_TO}")
     except (RuntimeError, subprocess.CalledProcessError) as e:
         die(describe(e))
 
