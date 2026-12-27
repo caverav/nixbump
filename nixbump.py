@@ -21,7 +21,8 @@ Cloudflare Access in front and set NIXBUMP_ACCESS_TEAM (you.cloudflareaccess.com
 NIXBUMP_ACCESS_AUD (the application's audience tag) and NIXBUMP_ACCESS_EMAILS (who may
 prepare and submit updates, separated by spaces).
 
-To get an email when a package you maintain has a new version: NIXBUMP_MAIL_TO,
+To get emails about new versions of packages you maintain, comments on your PRs and
+finished reviews: NIXBUMP_MAIL_TO,
 NIXBUMP_SMTP_HOST (smtp.example.org:587), NIXBUMP_SMTP_USER, NIXBUMP_SMTP_PASSWORD_FILE,
 and NIXBUMP_URL for the links to the dashboard. `nixbump.py mail` sends a test.
 """
@@ -620,11 +621,13 @@ def login(conn):
     return user
 
 
-def send_mail(subject, text):
+def send_mail(subject, text, thread=None):
     if not (MAIL_TO and SMTP_HOST and SMTP_USER and SMTP_PASSWORD_FILE):
         raise RuntimeError("set NIXBUMP_MAIL_TO, NIXBUMP_SMTP_HOST, NIXBUMP_SMTP_USER and NIXBUMP_SMTP_PASSWORD_FILE first")
     message = EmailMessage()
-    message["Subject"], message["From"], message["To"] = subject, f"nixbump <{SMTP_USER}>", MAIL_TO
+    message["Subject"], message["From"], message["To"] = " ".join(subject.split()), f"nixbump <{SMTP_USER}>", MAIL_TO
+    if thread:  # mail programs group everything about one PR
+        message["References"] = message["In-Reply-To"] = f"<{re.sub(r'[^A-Za-z0-9]+', '-', thread)}@nixbump>"
     message.set_content(text)
     host, _, port = SMTP_HOST.partition(":")
     with smtplib.SMTP(host, int(port or 587), timeout=60) as smtp:
@@ -666,6 +669,63 @@ def notify(conn):
         # every name of each package, or its twin would be announced next time
         conn.execute("INSERT OR IGNORE INTO notified SELECT attr, newest FROM row WHERE newest IS NOT NULL AND state != 'landed'"
                      " AND instr(maintainers, ?)", (f" {login(conn).lower()} ",))
+
+
+COMMENTS = """query($search: String!) { search(query: $search, type: ISSUE, first: 50) { nodes { ... on PullRequest {
+  number title url
+  comments(last: 30) { nodes { id url createdAt body author { login __typename } } }
+  reviews(last: 30) { nodes { id url createdAt state body author { login __typename }
+    comments(first: 30) { nodes { path body } } } } } } } }"""
+COMMENTED_REPOS = ("NixOS/nixpkgs", "Defelo/nixpkgs-review-gha")
+
+
+def mail_comments(conn):
+    """Email what other people wrote on your PRs since this was turned on, one message per PR."""
+    if not MAIL_TO:
+        return
+    now, me = dt.datetime.now(dt.timezone.utc), login(conn)
+    since = get_meta(conn, "comments_since")
+    if not since:
+        since = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        with conn:
+            set_meta(conn, "comments_since", since)
+    recent = max(since[:10], str(now.date() - dt.timedelta(days=14)))
+    search = " ".join(["is:pr", f"author:{me}", f"updated:>={recent}", *(f"repo:{r}" for r in COMMENTED_REPOS)])
+    out = run("gh", "api", "graphql", "-f", f"query={COMMENTS}", "-f", f"search={search}", capture=True)
+    told = {r[0] for r in conn.execute("SELECT attr FROM notified WHERE version = 'comment'")}
+    for pr in json.loads(out)["data"]["search"]["nodes"]:
+        new = [
+            c for c in pr["comments"]["nodes"] + pr["reviews"]["nodes"]
+            if c["createdAt"] >= since and c["id"] not in told
+            and c["author"] and c["author"]["login"] != me and c["author"]["__typename"] != "Bot"
+        ]
+        if not new:
+            continue
+        new.sort(key=lambda c: c["createdAt"])
+        parts = []
+        for c in new:
+            did = {"APPROVED": "approved", "CHANGES_REQUESTED": "asked for changes", "DISMISSED": "had a review dismissed"}
+            notes = [c["body"], *(f"{n['path']}:\n{n['body']}" for n in c.get("comments", {}).get("nodes", []))]
+            text = "\n\n".join(n.strip() for n in notes if n.strip())
+            parts.append(f"{c['author']['login']} {did.get(c.get('state'), 'commented')}:\n\n{text[:4000]}\n\n{c['url']}")
+        people = ", ".join(dict.fromkeys(c["author"]["login"] for c in new))
+        send_mail(f"{people} on {pr['title']} (#{pr['number']})", "\n\n----\n\n".join(parts), pr["url"])
+        with conn:
+            conn.executemany("INSERT OR IGNORE INTO notified VALUES (?, 'comment')", ((c["id"],) for c in new))
+
+
+def mail_review(key, state):
+    """Email the result of a finished review."""
+    info = load_record(key)
+    report = state.get("report") or ""
+    body = report.partition("\n---\n")[2] or report  # without the technical header
+    result = "stopped before it was done" if state["state"] == "stopped" else "all good" if ":white_check_mark:" in report[:40] else "has failures"
+    plain = re.sub(r"\n{3,}", "\n\n", re.sub(r"<[^>]+>|[*`]", "", re.sub(r"^ +", "", body, flags=re.M)))
+    icons = {":white_check_mark:": "OK:", ":x:": "FAILED:", ":warning:": "!", ":fast_forward:": "Skipped:", ":grey_question:": "?"}
+    for icon, word in icons.items():
+        plain = plain.replace(icon, word)
+    links = f"PR:        {info['pr_url']}\nRun:       {state['url']}\nDashboard: {DASHBOARD}/#update={urllib.parse.quote(key)}"
+    send_mail(f"Review {result}: {info['title']} (#{state['pr']})", f"{links}\n\n{plain}".strip(), info["pr_url"])
 
 
 def refresh(**limits):
@@ -1207,16 +1267,21 @@ def follow_review(key, state):
     if pr["state"] != "OPEN" or pr["headRefOid"] not in report:
         return save_review(key, {**state, "state": "outdated"})
     run("gh", "pr", "comment", state["pr"], "-R", "NixOS/nixpkgs", "--body-file", "-", capture=True, stdin=report)
-    save_review(key, {**state, "state": "posted"})
+    save_review(key, {**state, "state": "posted", "report": report})
 
 
 def follow_reviews():
     for path in REVIEWS.glob("*.json"):
-        if review_active(path.stem):
-            try:
-                follow_review(path.stem, load_review(path.stem))
-            except Exception:
-                traceback.print_exc()  # GitHub is unreachable or not ready; try again in a minute
+        key = path.stem
+        try:
+            if review_active(key):
+                follow_review(key, load_review(key))
+            state = load_review(key)
+            if MAIL_TO and state["state"] in ("posted", "stopped") and not state.get("mailed"):
+                mail_review(key, state)
+                save_review(key, {**state, "mailed": True})
+        except Exception:
+            traceback.print_exc()  # GitHub or the mail server is unreachable or not ready; try again in a minute
 
 
 def submit_from_dashboard(attr, data):
@@ -1449,8 +1514,13 @@ def serve(port):
             time.sleep(REFRESH_EVERY - age)
 
     def watch_reviews():
-        while True:
+        for minute in itertools.count():
             follow_reviews()
+            if minute % 5 == 0:
+                try:
+                    mail_comments(db())
+                except Exception:
+                    traceback.print_exc()
             time.sleep(60)
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)

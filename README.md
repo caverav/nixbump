@@ -18,7 +18,11 @@ nixos-unstable lags behind `master`, where updates are merged. With a nixpkgs cl
 
 ## Email
 
-nixbump can email you when a package you maintain has a new version that nobody merged yet. It checks those at every refresh, so about once an hour, and tells you once per version.
+While the dashboard is running, nixbump can email you:
+
+- when a package you maintain has a new version that nobody merged yet. It checks those at every refresh, so about once an hour, and tells you once per version.
+- when someone comments on or reviews one of your nixpkgs PRs, within about 5 minutes. Your own comments and those of CI bots do not count.
+- when a review you started is finished, with the report.
 
 | Variable | |
 | --- | --- |

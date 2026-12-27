@@ -15,8 +15,13 @@ import time
 import urllib.error
 import urllib.request
 
-import latest
-import nixbump as n
+# Before the import, so that no test can touch your real updates and reviews.
+SCRATCH = tempfile.TemporaryDirectory()
+os.environ.update({k: "" for k in os.environ if k.startswith("NIXBUMP_")})
+os.environ["NIXBUMP_CACHE"] = SCRATCH.name
+
+import latest  # noqa: E402
+import nixbump as n  # noqa: E402
 
 # Same order as Nix's builtins.compareVersions
 for low, high in [("1.0", "1.1"), ("2.3", "2.3.1"), ("2.3pre1", "2.3"), ("2.3a", "2.3.1"), ("1.9", "1.10"),
@@ -206,7 +211,7 @@ for bad in [None, "", "x", "x.y.z", f"{head}.{claims}.", f"{head}.{other}.{signa
 
 with tempfile.TemporaryDirectory() as tmp:
     n.CACHE = pathlib.Path(tmp)
-    n.PREPARED, n.JOBS, n.WORKTREES = n.CACHE / "prepared", n.CACHE / "jobs", n.CACHE / "trees"
+    n.PREPARED, n.JOBS, n.WORKTREES, n.REVIEWS = (n.CACHE / d for d in ("prepared", "jobs", "trees", "reviews"))
     with n.db() as conn:
         conn.execute("INSERT INTO row (attr, state, maintainers) VALUES ('hello', 'waiting', ' me ')")
     calls = []
@@ -272,6 +277,70 @@ with tempfile.TemporaryDirectory() as tmp:
     assert mails[1][0] == "a 3 is out" and len(mails) == 2
     with conn:
         conn.execute("DELETE FROM row WHERE attr != 'hello'")
+        conn.execute("DELETE FROM meta WHERE key = 'login'")
+    n.MAIL_TO = ""
+
+    # Email about comments: from people, on your PRs, once, and nothing from before it was turned on.
+    who = lambda login, kind="User": {"login": login, "__typename": kind}
+    say = lambda i, author, body="hi", at="2999-01-01T00:00:00Z", **more: {"id": i, "url": f"u{i}", "createdAt": at, "body": body, "author": author, **more}
+    prs = [{"number": 7, "title": "hello: 1 -> 2\nBcc: x@y", "url": "https://github.com/NixOS/nixpkgs/pull/7",
+            "comments": {"nodes": [say("1", who("Me")), say("2", who("ci", "Bot")), say("3", None), say("4", who("ann"), "old", "2000-01-01T00:00:00Z"), say("5", who("ann"), "Nice!")]},
+            "reviews": {"nodes": [say("6", who("bob"), "", state="CHANGES_REQUESTED", comments={"nodes": [{"path": "a.nix", "body": "Why?"}]})]}},
+           {"number": 8, "title": "quiet", "url": "x", "comments": {"nodes": []}, "reviews": {"nodes": []}}]
+    asked, before_run = [], n.run
+    n.run = lambda *cmd, **kw: asked.append(cmd) or json.dumps({"data": {"search": {"nodes": prs}}})
+    with conn:
+        n.set_meta(conn, "login", "Me")
+    n.mail_comments(conn)
+    assert asked == []  # off
+    n.MAIL_TO, mails[:] = "me@example.org", []
+    n.send_mail = broken
+    try:
+        n.mail_comments(conn)
+        raise SystemExit("must fail without a network")
+    except OSError:
+        pass
+    n.send_mail = lambda *mail: mails.append(mail)
+    n.mail_comments(conn)
+    n.mail_comments(conn)
+    assert len(mails) == 1 and "author:Me" in asked[0][-1] and "repo:NixOS/nixpkgs" in asked[0][-1], mails
+    subject, text, thread = mails[0]
+    assert subject.startswith("ann, bob on hello: 1 -> 2") and thread == prs[0]["url"]
+    assert "ann commented:\n\nNice!\n\nu5" in text and "bob asked for changes:\n\na.nix:\nWhy?" in text and "old" not in text
+    n.run = before_run
+
+    # The message itself: one line of subject, and one thread per PR.
+    class FakeSMTP:
+        def __init__(self, *_, **__): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def starttls(self, context): assert context.verify_mode == n.ssl.CERT_REQUIRED
+        def login(self, user, password): assert (user, password) == ("me@example.org", "pw")
+        def send_message(self, message): mails.append(message)
+
+    (n.CACHE / "pw").write_text("pw\n")
+    n.SMTP_HOST, n.SMTP_USER, n.SMTP_PASSWORD_FILE = "smtp.example.org", "me@example.org", str(n.CACHE / "pw")
+    real_smtp, n.smtplib.SMTP = n.smtplib.SMTP, FakeSMTP
+    real_send(subject, "é", thread)
+    assert mails[-1]["Subject"] == "ann, bob on hello: 1 -> 2 Bcc: x@y (#7)" and mails[-1]["Bcc"] is None
+    assert mails[-1]["References"] == "<https-github-com-NixOS-nixpkgs-pull-7@nixbump>" and "é" in mails[-1].get_content()
+    n.smtplib.SMTP = real_smtp
+
+    # Email about a finished review, once.
+    n.save_record({"attr": "hello", "title": "hello: 1 -> 2", "pr_url": prs[0]["url"]})
+    report = "## :x: `nixpkgs-review` result\n\n### `x86_64-linux`\n<details>\n  <summary>:x: 1 package failed to build:</summary>\n  <ul>\n    <li>hello</li>"
+    mails.clear()
+    n.save_review("hello", {"run": "1", "url": "r", "pr": "7", "state": "posted", "try": 1, "started": 0, "report": report})
+    n.follow_reviews()
+    n.follow_reviews()
+    assert len(mails) == 1 and mails[0][0] == "Review has failures: hello: 1 -> 2 (#7)" and "FAILED: 1 package failed" in mails[0][1], mails
+    assert "<" not in mails[0][1] and "hello" in mails[0][1]
+    n.save_review("hello", {"run": "1", "url": "r", "pr": "7", "state": "outdated", "try": 1, "started": 0})
+    n.follow_reviews()
+    assert len(mails) == 1  # you pushed or it was merged: no news
+    (n.REVIEWS / "hello.json").unlink()
+    n.record_path("hello").unlink()
+    with conn:
         conn.execute("DELETE FROM meta WHERE key = 'login'")
     n.MAIL_TO = ""
 
